@@ -60,7 +60,11 @@ function getGoogleSheetsCredentials() {
     return null;
   }
 
-  const privateKey = rawPrivateKey.replace(/\\\\n/g, '\n').replace(/\\n/g, '\n');
+  const privateKey = rawPrivateKey
+    .replace(/\\r\\n/g, '\n')
+    .replace(/\\\\n/g, '\n')
+    .replace(/\\n/g, '\n')
+    .replace(/\r/g, '');
   return { sheetId, clientEmail, privateKey };
 }
 

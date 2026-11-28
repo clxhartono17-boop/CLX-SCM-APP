@@ -1,4 +1,4 @@
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import {
   clearSessionCookie,
   hashPasswordScrypt,
@@ -6,7 +6,7 @@ import {
   signSessionJwt,
   verifyPassword,
 } from '../lib/auth';
-import { scmRepo } from '../lib/googleSheets';
+import { classifyGoogleSheetsError, scmRepo } from '../lib/googleSheets';
 import {
   canAdjustStock,
   canApproveCFO,
@@ -40,6 +40,14 @@ import { requireAuth, requireCsrfOrigin, requireModule } from './middleware';
 
 export const apiRouter = express.Router();
 
+function safeAsync(
+  fn: (req: Request, res: Response, next: NextFunction) => Promise<void>
+): (req: Request, res: Response, next: NextFunction) => void {
+  return (req, res, next) => {
+    void fn(req, res, next).catch(next);
+  };
+}
+
 apiRouter.use(express.json({ limit: '2mb' }));
 apiRouter.use(requireCsrfOrigin);
 
@@ -52,22 +60,26 @@ apiRouter.get('/health', (_req: Request, res: Response) => {
 });
 
 // Authentication Routes
-apiRouter.get('/auth/me', async (req: Request, res: Response) => {
-  const { extractSessionFromRequest } = await import('../lib/auth');
-  const session = extractSessionFromRequest(req);
-  if (!session) {
+apiRouter.get('/auth/me', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { extractSessionFromRequest } = await import('../lib/auth');
+    const session = extractSessionFromRequest(req);
+    if (!session) {
+      res.json({
+        authenticated: false,
+        user: null,
+        mode: scmRepo.isLiveSheets() ? 'google-sheets' : 'sandbox',
+      });
+      return;
+    }
     res.json({
-      authenticated: false,
-      user: null,
+      authenticated: true,
+      user: session.user,
       mode: scmRepo.isLiveSheets() ? 'google-sheets' : 'sandbox',
     });
-    return;
+  } catch (err) {
+    next(err);
   }
-  res.json({
-    authenticated: true,
-    user: session.user,
-    mode: scmRepo.isLiveSheets() ? 'google-sheets' : 'sandbox',
-  });
 });
 
 apiRouter.get('/auth/sandbox-roles', async (_req: Request, res: Response) => {
@@ -305,7 +317,7 @@ apiRouter.post(
   '/vendors',
   requireAuth,
   requireModule('vendors'),
-  async (req: Request, res: Response) => {
+  safeAsync(async (req: Request, res: Response) => {
     if (!canEditVendors(req.authUser!)) {
       res.status(403).json({ error: 'Hanya SCM / VM Dept yang dapat menambah atau mengubah vendor.' });
       return;
@@ -331,7 +343,7 @@ apiRouter.post(
     };
     const saved = await scmRepo.saveVendor(vendor, Boolean(b.isEdit));
     res.json({ vendor: saved });
-  }
+  })
 );
 
 // SPK Management
@@ -354,7 +366,7 @@ apiRouter.post(
   '/spk',
   requireAuth,
   requireModule('spk'),
-  async (req: Request, res: Response) => {
+  safeAsync(async (req: Request, res: Response) => {
     if (!canEditSpk(req.authUser!)) {
       res.status(403).json({ error: 'Hanya SCM / VM Dept yang dapat menerbitkan atau mengedit SPK.' });
       return;
@@ -407,14 +419,14 @@ apiRouter.post(
 
     const saved = await scmRepo.saveSpk(spk, Boolean(b.isEdit));
     res.json({ spk: saved });
-  }
+  })
 );
 
 apiRouter.post(
   '/spk/:noSpk/approve',
   requireAuth,
   requireModule('spk'),
-  async (req: Request, res: Response) => {
+  safeAsync(async (req: Request, res: Response) => {
     if (!canApproveCOO(req.authUser!)) {
       res.status(403).json({
         error: 'Hanya user dengan Hak Akses/Approval COO yang dapat menyetujui atau menolak SPK.',
@@ -437,7 +449,7 @@ apiRouter.post(
     };
     await scmRepo.saveSpk(updated, true);
     res.json({ spk: updated });
-  }
+  })
 );
 
 // Procurement & DB PO
@@ -460,7 +472,7 @@ apiRouter.post(
   '/procurement',
   requireAuth,
   requireModule('procurement'),
-  async (req: Request, res: Response) => {
+  safeAsync(async (req: Request, res: Response) => {
     if (!canEditProcurement(req.authUser!)) {
       res.status(403).json({ error: 'Hanya SCM / Procurement Dept yang dapat membuat pengajuan PO.' });
       return;
@@ -516,7 +528,7 @@ apiRouter.post(
 
     const saved = await scmRepo.addProcurement(record);
     res.json({ procurement: saved });
-  }
+  })
 );
 
 apiRouter.get(
@@ -538,7 +550,7 @@ apiRouter.put(
   '/db-po/:noPo',
   requireAuth,
   requireModule('db-po'),
-  async (req: Request, res: Response) => {
+  safeAsync(async (req: Request, res: Response) => {
     const noPo = decodeURIComponent(req.params.noPo);
     const b = req.body ?? {};
     const patch: Record<string, string> = {};
@@ -566,7 +578,7 @@ apiRouter.put(
     await scmRepo.updateDbPoMeta(noPo, patch);
     const dbPos = await scmRepo.getDbPos();
     res.json({ dbPos });
-  }
+  })
 );
 
 // GA & Site Readiness
@@ -589,7 +601,7 @@ apiRouter.post(
   '/ga-readiness',
   requireAuth,
   requireModule('ga-readiness'),
-  async (req: Request, res: Response) => {
+  safeAsync(async (req: Request, res: Response) => {
     if (!canEditGeneral(req.authUser!)) {
       res.status(403).json({
         error: 'Hanya SCM / GA Dept yang dapat memperbarui Site Readiness.',
@@ -622,7 +634,7 @@ apiRouter.post(
     };
     const saved = await scmRepo.saveGaReadiness(record, Boolean(b.isEdit));
     res.json({ record: saved });
-  }
+  })
 );
 
 // Logistic & Delivery
@@ -645,7 +657,7 @@ apiRouter.post(
   '/logistics',
   requireAuth,
   requireModule('logistics'),
-  async (req: Request, res: Response) => {
+  safeAsync(async (req: Request, res: Response) => {
     if (!canEditLogistics(req.authUser!)) {
       res.status(403).json({ error: 'Hanya SCM / Logistic Dept yang dapat mencatat pengiriman logistik.' });
       return;
@@ -691,7 +703,7 @@ apiRouter.post(
 
     const saved = await scmRepo.saveLogistic(record, Boolean(b.isEdit));
     res.json({ logistic: saved });
-  }
+  })
 );
 
 // Goods Receipt & Stock Split
@@ -714,7 +726,7 @@ apiRouter.post(
   '/goods-receipt',
   requireAuth,
   requireModule('goods-receipt'),
-  async (req: Request, res: Response) => {
+  safeAsync(async (req: Request, res: Response) => {
     if (!canEditLogistics(req.authUser!)) {
       res.status(403).json({ error: 'Hanya SCM / Logistic Dept yang dapat mencatat Goods Receipt.' });
       return;
@@ -766,7 +778,7 @@ apiRouter.post(
       master?.spec || poLine.spec
     );
     res.json(result);
-  }
+  })
 );
 
 // Stock Management & Stock GA
@@ -792,7 +804,7 @@ apiRouter.post(
   '/stock/adjust',
   requireAuth,
   requireModule('stock'),
-  async (req: Request, res: Response) => {
+  safeAsync(async (req: Request, res: Response) => {
     const b = req.body ?? {};
     const targetCategory = b.kategori === 'GA' ? 'GA' : 'Material Project';
     if (!canAdjustStock(req.authUser!, targetCategory)) {
@@ -826,7 +838,7 @@ apiRouter.post(
 
     await scmRepo.upsertStockItem(tabName, updated);
     res.json({ stock: updated });
-  }
+  })
 );
 
 // Configuration / User Management (Otorisasi)
@@ -852,25 +864,44 @@ apiRouter.post(
   '/users',
   requireAuth,
   requireModule('configuration'),
-  async (req: Request, res: Response) => {
-    const b = req.body ?? {};
-    if (!b.email || !b.userName || !b.role) {
-      res.status(400).json({ error: 'Email, User Name, dan Role wajib diisi.' });
-      return;
-    }
-    const passwordHash =
-      typeof b.password === 'string' && b.password.trim().length > 0
-        ? hashPasswordScrypt(b.password.trim())
-        : undefined;
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const b = req.body ?? {};
+      if (!b.email || !b.userName || !b.role) {
+        res.status(400).json({ error: 'Email, User Name, dan Role wajib diisi.' });
+        return;
+      }
+      const passwordHash =
+        typeof b.password === 'string' && b.password.trim().length > 0
+          ? hashPasswordScrypt(b.password.trim())
+          : undefined;
 
-    const saved = await scmRepo.upsertOtorisasiUser({
-      no: Number(b.no) || 0,
-      email: String(b.email).trim(),
-      userName: String(b.userName).trim(),
-      role: String(b.role).trim(),
-      permissions: sanitizePermissions(b.permissions ?? {}),
-      passwordHash,
-    });
-    res.json({ user: saved });
+      const saved = await scmRepo.upsertOtorisasiUser({
+        no: Number(b.no) || 0,
+        email: String(b.email).trim(),
+        userName: String(b.userName).trim(),
+        role: String(b.role).trim(),
+        permissions: sanitizePermissions(b.permissions ?? {}),
+        passwordHash,
+      });
+      res.json({ user: saved });
+    } catch (err) {
+      next(err);
+    }
   }
 );
+
+apiRouter.use((_req: Request, res: Response) => {
+  res.status(404).json({ error: 'Endpoint API tidak ditemukan.' });
+});
+
+apiRouter.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  console.error('Unhandled API error:', err);
+  if (res.headersSent) return;
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  const isSheetOrAuthErr =
+    /google|sheet|gaxios|pem|private key|403|404|unable to parse range|invalid_grant/i.test(raw);
+  res.status(500).json({
+    error: isSheetOrAuthErr ? classifyGoogleSheetsError(err) : raw || 'Terjadi kesalahan internal server.',
+  });
+});

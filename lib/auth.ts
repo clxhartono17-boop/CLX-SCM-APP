@@ -9,7 +9,12 @@ const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
 
 function getJwtSecret(): string {
   const envSecret = process.env.JWT_SECRET?.trim();
-  return envSecret && envSecret.length >= 16 ? envSecret : EPHEMERAL_SECRET;
+  if (envSecret && envSecret.length >= 16) return envSecret;
+  const sheetSeed = `${process.env.GOOGLE_SHEET_ID ?? ''}:${process.env.GOOGLE_PRIVATE_KEY ?? ''}`.trim();
+  if (sheetSeed.length > 10) {
+    return crypto.createHash('sha256').update(`clx-scm-jwt:${sheetSeed}`).digest('hex');
+  }
+  return EPHEMERAL_SECRET;
 }
 
 function base64UrlEncode(input: Buffer | string): string {
