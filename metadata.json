@@ -1,0 +1,6 @@
+{
+  "name": "CLX SCM E2E Monitoring System",
+  "description": "Sistem SCM Terintegrasi (E2E Monitoring CLX Project) dengan autentikasi RBA, integrasi real-time Google Sheets API, kontrol SPK Turnkey/Mandiri, Procurement, DB PO, Logistik, Goods Receipt, Pemisahan Stok Project & GA, serta cetak dokumen PDF resmi.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
