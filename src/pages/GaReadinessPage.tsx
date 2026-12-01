@@ -32,7 +32,7 @@ export function GaReadinessPage() {
   const [statusNidiSloBpujl, setStatusNidiSloBpujl] =
     useState<ReadinessStepStatus>('Belum Mulai');
   const [kesiapanK3, setKesiapanK3] = useState<ReadinessStepStatus>('Proses');
-  const [targetSelesai, setTargetSelesai] = useState('2026-12-15');
+  const [targetSelesai, setTargetSelesai] = useState('');
   const [statusKesiapanGa, setStatusKesiapanGa] =
     useState<GaReadinessRecord['statusKesiapanGa']>('In Progress');
   const [catatan, setCatatan] = useState('');
@@ -66,7 +66,7 @@ export function GaReadinessPage() {
     setStatusSik('Belum Mulai');
     setStatusNidiSloBpujl('Belum Mulai');
     setKesiapanK3('Proses');
-    setTargetSelesai('2026-12-15');
+    setTargetSelesai('');
     setStatusKesiapanGa('In Progress');
     setCatatan('');
     setModalOpen(true);

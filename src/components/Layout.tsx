@@ -51,7 +51,7 @@ export function Layout({
   actions?: React.ReactNode;
   children: React.ReactNode;
 }) {
-  const { user, mode, logout } = useAuth();
+  const { user, logout } = useAuth();
   const [mobileOpen, setMobileOpen] = useState(false);
   const navigate = useNavigate();
   const location = useLocation();
@@ -106,7 +106,7 @@ export function Layout({
           <div className="truncate text-[11px] text-blue-100/80">{user?.role}</div>
           <div className="mt-1.5 flex items-center gap-1.5 text-[11px] text-blue-100/80">
             <ClipboardCheck className="h-3.5 w-3.5 shrink-0" />
-            <span>{mode === 'google-sheets' ? 'Google Sheets Live' : 'Mode Sandbox Lokal'}</span>
+            <span>Google Sheets Live</span>
           </div>
         </div>
         <button

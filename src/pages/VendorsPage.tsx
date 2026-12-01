@@ -13,15 +13,15 @@ import { formatDateShort, formatRupiah } from '../utils/format';
 const EMPTY_VENDOR: VendorRecord = {
   idVendor: '',
   namaVendor: '',
-  kategori: 'Kontraktor EPC & Sipil',
+  kategori: '',
   pic: '',
   noTelp: '',
   email: '',
   statusKontrak: 'Aktif',
-  tglBerakhirKontrak: '2027-12-31',
+  tglBerakhirKontrak: '',
   totalSpkAktif: 0,
   totalNilaiPo: 0,
-  ratingSla: 4.5,
+  ratingSla: 0,
   catatan: '',
 };
 
@@ -338,7 +338,7 @@ export function VendorsPage() {
                 id="v-sla"
                 type="number"
                 step="0.1"
-                min="1"
+                min="0"
                 max="5"
                 value={form.ratingSla}
                 onChange={(e) => setForm({ ...form, ratingSla: Number(e.target.value) })}

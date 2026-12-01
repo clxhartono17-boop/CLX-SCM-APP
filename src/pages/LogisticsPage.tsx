@@ -84,7 +84,7 @@ export function LogisticsPage() {
     setNoSpk(defaultSpk?.noSpk ?? '');
     setNoPo('');
     setNoDo(`DO-CLX-${String(logistics.length + 1).padStart(3, '0')}`);
-    setEkspedisi(dropdown?.expedition[0] ?? 'CLX Fleet Internal');
+    setEkspedisi(dropdown?.expedition[0] ?? '');
     setTglKirim(new Date().toISOString().slice(0, 10));
     setEstimasiTiba('');
     setTglTibaAktual('');
@@ -377,6 +377,7 @@ export function LogisticsPage() {
                   onChange={(e) => setEkspedisi(e.target.value)}
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
                 >
+                  <option value="">-- Pilih Ekspedisi --</option>
                   {(dropdown?.expedition ?? []).map((ex) => (
                     <option key={ex} value={ex}>
                       {ex}

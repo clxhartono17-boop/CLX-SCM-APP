@@ -8,7 +8,6 @@ import {
   computeDashboardSummary,
   computeVendorDynamicMetrics,
 } from './scmRules';
-import { createInitialSeedStore, type ScmMemoryStore } from './seedData';
 import type {
   AuthUser,
   DashboardSummary,
@@ -107,9 +106,13 @@ export function isGoogleSheetsConfigured(): boolean {
 
 let cachedSheetsClient: { client: sheets_v4.Sheets; sheetId: string } | null = null;
 
-function getSheetsClient(): { client: sheets_v4.Sheets; sheetId: string } | null {
+function requireSheetsClient(): { client: sheets_v4.Sheets; sheetId: string } {
   const creds = getGoogleSheetsCredentials();
-  if (!creds) return null;
+  if (!creds) {
+    throw new Error(
+      'Google Sheets belum dikonfigurasi. Pastikan GOOGLE_SHEET_ID, GOOGLE_SERVICE_ACCOUNT_EMAIL, dan GOOGLE_PRIVATE_KEY sudah diatur.'
+    );
+  }
   if (cachedSheetsClient && cachedSheetsClient.sheetId === creds.sheetId) {
     return cachedSheetsClient;
   }
@@ -164,8 +167,7 @@ function colVal(row: string[], map: Map<string, number>, ...candidates: string[]
 }
 
 async function readSheetValues(range: string): Promise<string[][]> {
-  const ctx = getSheetsClient();
-  if (!ctx) return [];
+  const ctx = requireSheetsClient();
   const res = await ctx.client.spreadsheets.values.get({
     spreadsheetId: ctx.sheetId,
     range,
@@ -175,8 +177,7 @@ async function readSheetValues(range: string): Promise<string[][]> {
 }
 
 async function readSheetFormulas(range: string): Promise<string[][]> {
-  const ctx = getSheetsClient();
-  if (!ctx) return [];
+  const ctx = requireSheetsClient();
   const res = await ctx.client.spreadsheets.values.get({
     spreadsheetId: ctx.sheetId,
     range,
@@ -186,8 +187,7 @@ async function readSheetFormulas(range: string): Promise<string[][]> {
 }
 
 async function appendSheetRow(tabRange: string, values: Array<string | number>): Promise<void> {
-  const ctx = getSheetsClient();
-  if (!ctx) return;
+  const ctx = requireSheetsClient();
   await ctx.client.spreadsheets.values.append({
     spreadsheetId: ctx.sheetId,
     range: tabRange,
@@ -206,8 +206,7 @@ async function updateSheetRowSafe(
   endColLetter: string,
   values: Array<string | number | null>
 ): Promise<void> {
-  const ctx = getSheetsClient();
-  if (!ctx) return;
+  const ctx = requireSheetsClient();
   const range = `'${tabName}'!A${rowNumber1Based}:${endColLetter}${rowNumber1Based}`;
   const existingFormulas = (await readSheetFormulas(range))[0] ?? [];
 
@@ -362,59 +361,17 @@ export function parseOtorisasiRows(
     });
 }
 
-// Singleton in-memory store used when Google Sheets env vars are not configured
-const memoryStore: ScmMemoryStore = createInitialSeedStore();
-
 export const scmRepo = {
   isLiveSheets(): boolean {
     return isGoogleSheetsConfigured();
   },
 
   async getOtorisasiUsers(includePasswords = false): Promise<OtorisasiRecord[]> {
-    if (!isGoogleSheetsConfigured()) {
-      return memoryStore.otorisasi.map((u) => ({
-        ...u,
-        password: includePasswords ? u.password : undefined,
-      }));
-    }
-
     const rows = await readSheetValues('Otorisasi!A1:Z50');
     return parseOtorisasiRows(rows, includePasswords);
   },
 
   async upsertOtorisasiUser(input: OtorisasiRecord & { passwordHash?: string }): Promise<AuthUser> {
-    if (!isGoogleSheetsConfigured()) {
-      const idx = memoryStore.otorisasi.findIndex(
-        (u) => u.email.toLowerCase() === input.email.toLowerCase()
-      );
-      if (idx >= 0) {
-        const existing = memoryStore.otorisasi[idx];
-        memoryStore.otorisasi[idx] = {
-          ...existing,
-          userName: input.userName,
-          role: input.role,
-          permissions: input.permissions,
-          password: input.passwordHash ?? existing.password,
-        };
-      } else {
-        memoryStore.otorisasi.push({
-          no: memoryStore.otorisasi.length + 1,
-          email: input.email,
-          userName: input.userName,
-          role: input.role,
-          password: input.passwordHash,
-          permissions: input.permissions,
-        });
-      }
-      return {
-        no: idx >= 0 ? memoryStore.otorisasi[idx].no : memoryStore.otorisasi.length,
-        email: input.email,
-        userName: input.userName,
-        role: input.role,
-        permissions: input.permissions,
-      };
-    }
-
     const rows = await readSheetValues('Otorisasi!A1:Z50');
     const headers = rows.length > 0 ? headerIndexMap(rows[0]) : new Map();
     let matchRowIndex = -1;
@@ -455,9 +412,6 @@ export const scmRepo = {
   },
 
   async getQuerySites(): Promise<QuerySite[]> {
-    if (!isGoogleSheetsConfigured()) {
-      return memoryStore.querySites;
-    }
     const [mainRows, axRows] = await Promise.all([
       readSheetValuesOptional('Query!A1:AR3676'),
       readSheetValuesOptional('Query!AX1:AX3676'),
@@ -489,11 +443,8 @@ export const scmRepo = {
   },
 
   async getMasterSow(): Promise<MasterSowItem[]> {
-    if (!isGoogleSheetsConfigured()) {
-      return memoryStore.masterSow;
-    }
     const rows = await readSheetValuesOptional("'Master SOW'!A1:D200");
-    if (rows.length < 2) return memoryStore.masterSow;
+    if (rows.length < 2) return [];
     const headers = headerIndexMap(rows[0]);
     return rows
       .slice(1)
@@ -507,9 +458,6 @@ export const scmRepo = {
   },
 
   async getMasterItems(): Promise<MasterItem[]> {
-    if (!isGoogleSheetsConfigured()) {
-      return memoryStore.masterItems;
-    }
     const rows = await readSheetValuesOptional("'Master Item'!A1:G49");
     if (rows.length < 2) return [];
     const headers = headerIndexMap(rows[0]);
@@ -533,11 +481,18 @@ export const scmRepo = {
   },
 
   async getMasterDropdown(): Promise<MasterDropdown> {
-    if (!isGoogleSheetsConfigured()) {
-      return memoryStore.masterDropdown;
-    }
+    const emptyDropdown: MasterDropdown = {
+      mitra: [],
+      noTlpn: [],
+      chargerType: [],
+      epcName: [],
+      masterSow: [],
+      expedition: [],
+      projectName: [],
+      termin: [],
+    };
     const rows = await readSheetValuesOptional("'Master Dropdown'!A1:H50");
-    if (rows.length < 2) return memoryStore.masterDropdown;
+    if (rows.length < 2) return emptyDropdown;
     const headers = headerIndexMap(rows[0]);
     const collect = (colName: string): string[] => {
       const idx = headers.get(colName.toLowerCase());
@@ -563,9 +518,6 @@ export const scmRepo = {
 
   async getVendors(): Promise<VendorRecord[]> {
     const [spks, procurements] = await Promise.all([this.getSpks(), this.getProcurements()]);
-    if (!isGoogleSheetsConfigured()) {
-      return computeVendorDynamicMetrics(memoryStore.vendors, spks, procurements);
-    }
     const rows = await readSheetValuesOptional("'Vendor Management'!A1:L");
     if (rows.length < 2) return [];
     const headers = headerIndexMap(rows[0]);
@@ -583,23 +535,13 @@ export const scmRepo = {
         tglBerakhirKontrak: colVal(r, headers, 'Tgl Berakhir Kontrak'),
         totalSpkAktif: parseNumber(colVal(r, headers, 'Total SPK Aktif')),
         totalNilaiPo: parseNumber(colVal(r, headers, 'Total Nilai PO')),
-        ratingSla: parseNumber(colVal(r, headers, 'Rating SLA')) || 4.5,
+        ratingSla: parseNumber(colVal(r, headers, 'Rating SLA')),
         catatan: colVal(r, headers, 'Catatan'),
       }));
     return computeVendorDynamicMetrics(list, spks, procurements);
   },
 
   async saveVendor(vendor: VendorRecord, isEdit: boolean): Promise<VendorRecord> {
-    if (!isGoogleSheetsConfigured()) {
-      const idx = memoryStore.vendors.findIndex((v) => v.idVendor === vendor.idVendor);
-      if (idx >= 0) {
-        memoryStore.vendors[idx] = vendor;
-      } else {
-        memoryStore.vendors.unshift(vendor);
-      }
-      return vendor;
-    }
-
     const rows = await readSheetValuesOptional("'Vendor Management'!A1:L");
     const headers = rows.length > 0 ? headerIndexMap(rows[0]) : new Map();
     const rowPayload: Array<string | number | null> = [
@@ -636,9 +578,6 @@ export const scmRepo = {
   },
 
   async getSpks(): Promise<SpkRecord[]> {
-    if (!isGoogleSheetsConfigured()) {
-      return memoryStore.spks;
-    }
     const rows = await readSheetValuesOptional("'SPK Management'!A1:V");
     if (rows.length < 2) return [];
     const headers = headerIndexMap(rows[0]);
@@ -672,16 +611,6 @@ export const scmRepo = {
   },
 
   async saveSpk(spk: SpkRecord, isEdit: boolean): Promise<SpkRecord> {
-    if (!isGoogleSheetsConfigured()) {
-      const idx = memoryStore.spks.findIndex((s) => s.noSpk === spk.noSpk);
-      if (idx >= 0) {
-        memoryStore.spks[idx] = spk;
-      } else {
-        memoryStore.spks.unshift(spk);
-      }
-      return spk;
-    }
-
     const rowPayload: Array<string | number | null> = [
       spk.noSpk,
       spk.tglSpk,
@@ -723,9 +652,6 @@ export const scmRepo = {
   },
 
   async getProcurements(): Promise<ProcurementRecord[]> {
-    if (!isGoogleSheetsConfigured()) {
-      return memoryStore.procurements;
-    }
     const rows = await readSheetValuesOptional('Procurement!A1:T');
     if (rows.length < 2) return [];
     const headers = headerIndexMap(rows[0]);
@@ -744,7 +670,7 @@ export const scmRepo = {
           noSpk: colVal(r, headers, 'No. SPK'),
           siteId: colVal(r, headers, 'Site ID'),
           namaLokasi: colVal(r, headers, 'Nama Lokasi'),
-          metodeSpk: (colVal(r, headers, 'Metode SPK') as ProcurementRecord['metodeSpk']) || 'Mandiri',
+          metodeSpk: (colVal(r, headers, 'Metode SPK') as ProcurementRecord['metodeSpk']) || 'CLX',
           vendor: colVal(r, headers, 'Vendor', 'Mitra'),
           kategoriKebutuhan:
             colVal(r, headers, 'Kategori Kebutuhan') === 'GA' ? 'GA' : 'Material Project',
@@ -767,10 +693,6 @@ export const scmRepo = {
   },
 
   async addProcurement(item: ProcurementRecord): Promise<ProcurementRecord> {
-    if (!isGoogleSheetsConfigured()) {
-      memoryStore.procurements.unshift(item);
-      return item;
-    }
     await appendSheetRow('Procurement!A1:T', [
       item.id,
       item.noPo,
@@ -798,11 +720,6 @@ export const scmRepo = {
 
   async getDbPos(): Promise<DbPoRecord[]> {
     const procurements = await this.getProcurements();
-    if (!isGoogleSheetsConfigured()) {
-      const metaMap = new Map(Object.entries(memoryStore.dbPoMeta));
-      return aggregateDbPoRecords(procurements, metaMap);
-    }
-
     const rows = await readSheetValuesOptional("'DB PO'!A1:P");
     const metaMap = new Map<string, Partial<DbPoRecord>>();
     if (rows.length >= 2) {
@@ -825,27 +742,6 @@ export const scmRepo = {
     noPo: string,
     patch: Partial<Pick<DbPoRecord, 'statusPo' | 'linkPdfPo' | 'approvalCfo' | 'catatan'>>
   ): Promise<void> {
-    if (!isGoogleSheetsConfigured()) {
-      memoryStore.dbPoMeta[noPo] = { ...memoryStore.dbPoMeta[noPo], ...patch };
-      if (patch.approvalCfo) {
-        memoryStore.procurements = memoryStore.procurements.map((p) =>
-          p.noPo === noPo
-            ? {
-                ...p,
-                approvalCfo: patch.approvalCfo!,
-                statusPengadaan:
-                  patch.approvalCfo === 'Approved'
-                    ? 'Disetujui'
-                    : patch.approvalCfo === 'Rejected'
-                      ? 'Ditolak'
-                      : p.statusPengadaan,
-              }
-            : p
-        );
-      }
-      return;
-    }
-
     const dbPos = await this.getDbPos();
     const current = dbPos.find((d) => d.noPo === noPo);
     if (!current) return;
@@ -881,9 +777,6 @@ export const scmRepo = {
   },
 
   async getGaReadiness(): Promise<GaReadinessRecord[]> {
-    if (!isGoogleSheetsConfigured()) {
-      return memoryStore.gaReadiness;
-    }
     const rows = await readSheetValuesOptional("'GA & Site Readiness'!A1:L");
     if (rows.length < 2) return [];
     const headers = headerIndexMap(rows[0]);
@@ -916,16 +809,6 @@ export const scmRepo = {
   },
 
   async saveGaReadiness(record: GaReadinessRecord, isEdit: boolean): Promise<GaReadinessRecord> {
-    if (!isGoogleSheetsConfigured()) {
-      const idx = memoryStore.gaReadiness.findIndex((g) => g.siteId === record.siteId);
-      if (idx >= 0) {
-        memoryStore.gaReadiness[idx] = record;
-      } else {
-        memoryStore.gaReadiness.unshift({ ...record, no: memoryStore.gaReadiness.length + 1 });
-      }
-      return record;
-    }
-
     const rows = await readSheetValuesOptional("'GA & Site Readiness'!A1:L");
     const headers = rows.length > 0 ? headerIndexMap(rows[0]) : new Map();
     const rowPayload: Array<string | number | null> = [
@@ -957,9 +840,6 @@ export const scmRepo = {
   },
 
   async getLogistics(): Promise<LogisticRecord[]> {
-    if (!isGoogleSheetsConfigured()) {
-      return memoryStore.logistics;
-    }
     const rows = await readSheetValuesOptional("'Logistic & Delivery'!A1:S");
     if (rows.length < 2) return [];
     const headers = headerIndexMap(rows[0]);
@@ -973,7 +853,7 @@ export const scmRepo = {
         noPo: colVal(r, headers, 'No. PO'),
         siteId: colVal(r, headers, 'Site ID'),
         namaLokasi: colVal(r, headers, 'Nama Lokasi'),
-        metodeSpk: (colVal(r, headers, 'Metode SPK') as LogisticRecord['metodeSpk']) || 'Mandiri',
+        metodeSpk: (colVal(r, headers, 'Metode SPK') as LogisticRecord['metodeSpk']) || 'CLX',
         statusKewajibanKirim:
           (colVal(
             r,
@@ -994,16 +874,6 @@ export const scmRepo = {
   },
 
   async saveLogistic(record: LogisticRecord, isEdit: boolean): Promise<LogisticRecord> {
-    if (!isGoogleSheetsConfigured()) {
-      const idx = memoryStore.logistics.findIndex((l) => l.id === record.id);
-      if (idx >= 0) {
-        memoryStore.logistics[idx] = record;
-      } else {
-        memoryStore.logistics.unshift(record);
-      }
-      return record;
-    }
-
     const rowPayload: Array<string | number | null> = [
       record.id,
       record.noDo,
@@ -1039,9 +909,6 @@ export const scmRepo = {
   },
 
   async getGoodsReceipts(): Promise<GoodsReceiptRecord[]> {
-    if (!isGoogleSheetsConfigured()) {
-      return memoryStore.goodsReceipts;
-    }
     const rows = await readSheetValuesOptional("'Goods Receipt'!A1:Q");
     if (rows.length < 2) return [];
     const headers = headerIndexMap(rows[0]);
@@ -1080,13 +947,6 @@ export const scmRepo = {
     const [stockProject, stockGa] = await Promise.all([this.getStockProject(), this.getStockGa()]);
     const stockResult = applyGoodsReceiptToStock(record, unitPrice, spec, stockProject, stockGa);
 
-    if (!isGoogleSheetsConfigured()) {
-      memoryStore.goodsReceipts.unshift(record);
-      memoryStore.stockProject = stockResult.updatedProject;
-      memoryStore.stockGa = stockResult.updatedGa;
-      return { gr: record, stockTabUpdated: stockResult.targetTab };
-    }
-
     await appendSheetRow("'Goods Receipt'!A1:Q", [
       record.id,
       record.noGr,
@@ -1122,16 +982,10 @@ export const scmRepo = {
   },
 
   async getStockProject(): Promise<StockRecord[]> {
-    if (!isGoogleSheetsConfigured()) {
-      return memoryStore.stockProject;
-    }
     return this.readStockTab('Stock Management', 'Material Project');
   },
 
   async getStockGa(): Promise<StockRecord[]> {
-    if (!isGoogleSheetsConfigured()) {
-      return memoryStore.stockGa;
-    }
     return this.readStockTab('Stock GA', 'GA');
   },
 
@@ -1176,18 +1030,6 @@ export const scmRepo = {
     tabName: 'Stock Management' | 'Stock GA',
     item: StockRecord
   ): Promise<StockRecord> {
-    if (!isGoogleSheetsConfigured()) {
-      const target =
-        tabName === 'Stock Management' ? memoryStore.stockProject : memoryStore.stockGa;
-      const idx = target.findIndex((s) => s.kodeMaterial === item.kodeMaterial);
-      if (idx >= 0) {
-        target[idx] = item;
-      } else {
-        target.unshift(item);
-      }
-      return item;
-    }
-
     const rows = await readSheetValuesOptional(`'${tabName}'!A1:K`);
     const headers = rows.length > 0 ? headerIndexMap(rows[0]) : new Map();
     const rowPayload: Array<string | number | null> = [

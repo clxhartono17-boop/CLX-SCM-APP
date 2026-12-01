@@ -25,7 +25,6 @@ const PERM_LABELS: Array<{ key: keyof UserPermissions; label: string; desc: stri
 
 export function ConfigurationPage() {
   const [users, setUsers] = useState<AuthUser[]>([]);
-  const [mode, setMode] = useState<'google-sheets' | 'sandbox'>('sandbox');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
@@ -40,11 +39,8 @@ export function ConfigurationPage() {
   const loadUsers = async () => {
     setLoading(true);
     try {
-      const res = await apiFetch<{ users: AuthUser[]; mode: 'google-sheets' | 'sandbox' }>(
-        '/api/users'
-      );
+      const res = await apiFetch<{ users: AuthUser[] }>('/api/users');
       setUsers(res.users);
-      setMode(res.mode);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal memuat konfigurasi user.');
     } finally {
@@ -59,7 +55,7 @@ export function ConfigurationPage() {
   const openCreate = () => {
     setEmail('');
     setUserName('');
-    setRole('SCM Staff');
+    setRole('');
     setPassword('');
     setPermissions({ ...DEFAULT_PERMS });
     setModalOpen(true);
@@ -191,11 +187,7 @@ export function ConfigurationPage() {
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-600">
                   Status saat ini:{' '}
-                  <strong className="text-[#0F4C81]">
-                    {mode === 'google-sheets'
-                      ? 'Terhubung ke Google Sheets Produksi'
-                      : 'Mode Sandbox Lokal (Variabel Environment Google Sheets belum diisi)'}
-                  </strong>
+                  <strong className="text-[#0F4C81]">Terhubung ke Google Sheets Produksi</strong>
                 </p>
               </div>
             </div>
@@ -219,7 +211,7 @@ JWT_SECRET="minimal-32-karakter-rahasia-produksi"`}
                 <li>Bagikan Google Sheet Anda ke email Service Account sebagai <strong>Editor</strong>.</li>
                 <li>Push repository ke GitHub dan import ke dashboard Vercel.</li>
                 <li>Tambahkan 4 Environment Variables di Settings &rarr; Environment Variables Vercel.</li>
-                <li>File <code className="font-mono text-slate-900">vercel.json</code> &amp; <code className="font-mono text-slate-900">api/index.ts</code> otomatis melayani API routes dan SPA frontend.</li>
+                <li>File <code className="font-mono text-slate-900">vercel.json</code> &amp; <code className="font-mono text-slate-900">api/index.mjs</code> otomatis melayani API routes dan SPA frontend.</li>
               </ol>
             </div>
           </div>

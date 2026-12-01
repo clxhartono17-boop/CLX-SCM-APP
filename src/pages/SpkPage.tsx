@@ -22,7 +22,6 @@ import { formatDateShort, formatRupiah } from '../utils/format';
 import { generateSpkPdf } from '../utils/pdfGenerator';
 
 const ROMAN_MONTHS = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X', 'XI', 'XII'];
-const DEFAULT_KONTAK_CLX = 'Wikantiyoso S. (0878-8855-0300)\nHartono (0818-0690-9317)';
 
 function buildSuggestedSpkNumber(existingCount: number, tipe: TipeSpk, dateStr: string): string {
   const parsed = new Date(dateStr || new Date().toISOString().slice(0, 10));
@@ -56,11 +55,11 @@ export function SpkPage() {
   const [tipeSpk, setTipeSpk] = useState<TipeSpk>('Cons');
   const [metodeSpk, setMetodeSpk] = useState<MetodeSpk>('CLX');
   const [tglSpk, setTglSpk] = useState(() => new Date().toISOString().slice(0, 10));
-  const [proyek, setProyek] = useState('V-Green');
+  const [proyek, setProyek] = useState('');
   const [jenisSow, setJenisSow] = useState('');
   const [mitra, setMitra] = useState('');
   const [kontakMitra, setKontakMitra] = useState('');
-  const [kontakClx, setKontakClx] = useState(DEFAULT_KONTAK_CLX);
+  const [kontakClx, setKontakClx] = useState('');
   const [wilayah, setWilayah] = useState('');
   const [picSite, setPicSite] = useState('');
   const [linkMaps, setLinkMaps] = useState('');
@@ -133,7 +132,7 @@ export function SpkPage() {
   };
 
   const pickDefaultSow = (targetTipe: TipeSpk): string => {
-    if (sowCodes.length === 0) return targetTipe === 'Survey' ? 'Survey EVC' : 'Instalasi EVC';
+    if (sowCodes.length === 0) return '';
     if (targetTipe === 'Survey') {
       return sowCodes.find((c) => /survey/i.test(c)) ?? sowCodes[0];
     }
@@ -185,15 +184,15 @@ export function SpkPage() {
     setNoSpkEdited(false);
     setNoSpk(buildSuggestedSpkNumber(spks.length, 'Cons', defaultDate));
     setSiteId(firstSite?.siteId ?? '');
-    setProyek(dropdown?.projectName[0] ?? 'V-Green');
+    setProyek(dropdown?.projectName[0] ?? '');
     setJenisSow(pickDefaultSow('Cons'));
     setMitra(defaultMitra);
     setKontakMitra(resolveMitraPhone(defaultMitra));
-    setKontakClx(DEFAULT_KONTAK_CLX);
+    setKontakClx('');
     setWilayah(defaultAuto.wilayah);
     setPicSite(defaultAuto.picSite);
     setLinkMaps(defaultAuto.linkMaps);
-    setNilaiSpk(125000000);
+    setNilaiSpk(0);
     setCatatan('');
     setModalOpen(true);
   };
@@ -549,6 +548,7 @@ export function SpkPage() {
                 onChange={(e) => setJenisSow(e.target.value)}
                 className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
               >
+                <option value="">-- Pilih Jenis SOW --</option>
                 {sowCodes.map((code) => (
                   <option key={code} value={code}>
                     {code}
@@ -561,19 +561,32 @@ export function SpkPage() {
               <label htmlFor="spk-proyek" className="mb-1.5 block text-xs font-semibold text-slate-700">
                 Proyek *
               </label>
-              <select
-                id="spk-proyek"
-                required
-                value={proyek}
-                onChange={(e) => setProyek(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-              >
-                {Array.from(new Set(['V-Green', ...(dropdown?.projectName ?? [])])).map((proj) => (
-                  <option key={proj} value={proj}>
-                    {proj}
-                  </option>
-                ))}
-              </select>
+              {(dropdown?.projectName ?? []).length > 0 ? (
+                <select
+                  id="spk-proyek"
+                  required
+                  value={proyek}
+                  onChange={(e) => setProyek(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                >
+                  <option value="">-- Pilih Proyek --</option>
+                  {(dropdown?.projectName ?? []).map((proj) => (
+                    <option key={proj} value={proj}>
+                      {proj}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  id="spk-proyek"
+                  type="text"
+                  required
+                  value={proyek}
+                  onChange={(e) => setProyek(e.target.value)}
+                  placeholder="Nama Proyek"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
+              )}
             </div>
           </div>
 
@@ -653,6 +666,7 @@ export function SpkPage() {
                 onChange={(e) => handleMitraChange(e.target.value)}
                 className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
               >
+                <option value="">-- Pilih Mitra --</option>
                 {(dropdown?.mitra ?? []).map((m) => (
                   <option key={m} value={m}>
                     {m}

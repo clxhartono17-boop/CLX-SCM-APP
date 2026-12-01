@@ -39,7 +39,7 @@ export function ProcurementPage() {
   const [kategoriKebutuhan, setKategoriKebutuhan] = useState<KategoriKebutuhan>('Material Project');
   const [kodeMaterial, setKodeMaterial] = useState('');
   const [qty, setQty] = useState(1);
-  const [termin, setTermin] = useState('TOP 30 Hari');
+  const [termin, setTermin] = useState('');
   const [catatan, setCatatan] = useState('');
 
   const loadAll = async () => {
@@ -91,7 +91,7 @@ export function ProcurementPage() {
     const firstItem = masterItems.find((m) => m.category === 'Material Project');
     setKodeMaterial(firstItem?.materialCode ?? '');
     setQty(1);
-    setTermin(dropdown?.termin[0] ?? 'TOP 30 Hari');
+    setTermin(dropdown?.termin[0] ?? '');
     setCatatan('');
     setModalOpen(true);
   };
@@ -348,6 +348,7 @@ export function ProcurementPage() {
                 onChange={(e) => setVendor(e.target.value)}
                 className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
               >
+                <option value="">-- Pilih Vendor --</option>
                 {(dropdown?.mitra ?? []).map((m) => (
                   <option key={m} value={m}>
                     {m}
@@ -396,6 +397,7 @@ export function ProcurementPage() {
                 onChange={(e) => setTermin(e.target.value)}
                 className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
               >
+                <option value="">-- Pilih Termin --</option>
                 {(dropdown?.termin ?? []).map((t) => (
                   <option key={t} value={t}>
                     {t}

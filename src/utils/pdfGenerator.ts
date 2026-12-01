@@ -197,7 +197,7 @@ export async function generateSpkPdf(
   }
   doc.roundedRect(128, 35.5, 66, 20, 1.2, 1.2, 'FD');
 
-  const sowLabel = (spk.jenisSow || (spk.tipeSpk === 'Cons' ? 'INSTALASI EVC' : 'SURVEY')).toUpperCase();
+  const sowLabel = (spk.jenisSow || spk.tipeSpk).toUpperCase();
   const kategoriLabel =
     spk.tipeSpk === 'Cons' ? `KATEGORI: ${spk.metodeSpk.toUpperCase()}` : 'KATEGORI: SURVEY';
 
@@ -226,8 +226,7 @@ export async function generateSpkPdf(
   const pekerjaanLabel =
     spk.tipeSpk === 'Cons' ? `Construction (${spk.metodeSpk})` : 'Survey';
   const mitraDisplay = spk.kontakMitra ? `${spk.mitra} (${spk.kontakMitra})` : spk.mitra;
-  const kontakClxRaw =
-    spk.kontakClx || 'Wikantiyoso S. (0878-8855-0300)\nHartono (0818-0690-9317)';
+  const kontakClxRaw = spk.kontakClx || '-';
   const kontakClxFormatted = `: ${kontakClxRaw.split('\n').join('\n  ')}`;
 
   autoTable(doc, {

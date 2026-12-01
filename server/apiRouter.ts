@@ -55,7 +55,8 @@ apiRouter.use(requireCsrfOrigin);
 apiRouter.get('/health', (_req: Request, res: Response) => {
   res.json({
     ok: true,
-    mode: scmRepo.isLiveSheets() ? 'google-sheets' : 'sandbox',
+    mode: 'google-sheets',
+    configured: scmRepo.isLiveSheets(),
   });
 });
 
@@ -68,102 +69,40 @@ apiRouter.get('/auth/me', async (req: Request, res: Response, next: NextFunction
       res.json({
         authenticated: false,
         user: null,
-        mode: scmRepo.isLiveSheets() ? 'google-sheets' : 'sandbox',
+        mode: 'google-sheets',
       });
       return;
     }
     res.json({
       authenticated: true,
       user: session.user,
-      mode: scmRepo.isLiveSheets() ? 'google-sheets' : 'sandbox',
+      mode: 'google-sheets',
     });
   } catch (err) {
     next(err);
   }
 });
 
-apiRouter.get('/auth/sandbox-roles', async (_req: Request, res: Response) => {
-  if (scmRepo.isLiveSheets()) {
-    try {
-      const users = await scmRepo.getOtorisasiUsers(false);
-      res.json({
-        enabled: false,
-        hasClaimedPassword: true,
-        users: [],
-        sheetsConnected: true,
-        userCount: users.length,
-      });
-    } catch (err) {
-      const { classifyGoogleSheetsError } = await import('../lib/googleSheets');
-      res.json({
-        enabled: false,
-        hasClaimedPassword: true,
-        users: [],
-        sheetsConnected: false,
-        sheetsError: classifyGoogleSheetsError(err),
-      });
-    }
-    return;
-  }
-  const users = await scmRepo.getOtorisasiUsers(true);
-  const hasClaimedPassword = users.some((u) => Boolean(u.password));
-  res.json({
-    enabled: true,
-    hasClaimedPassword,
-    users: users.map(({ password: _pw, ...rest }) => rest),
-  });
-});
-
-apiRouter.post('/auth/bootstrap-admin', async (req: Request, res: Response) => {
-  if (scmRepo.isLiveSheets()) {
-    res.status(403).json({
-      error: 'Bootstrap dinonaktifkan saat terhubung ke Google Sheets produksi.',
+apiRouter.get('/auth/status', async (_req: Request, res: Response) => {
+  if (!scmRepo.isLiveSheets()) {
+    res.json({
+      sheetsConnected: false,
+      sheetsError:
+        'Google Sheets belum dikonfigurasi. Pastikan GOOGLE_SHEET_ID, GOOGLE_SERVICE_ACCOUNT_EMAIL, dan GOOGLE_PRIVATE_KEY sudah diatur.',
     });
     return;
   }
   try {
-    const existingUsers = await scmRepo.getOtorisasiUsers(true);
-    if (existingUsers.some((u) => Boolean(u.password))) {
-      res.status(403).json({
-        error: 'Password admin sandbox sudah diklaim. Silakan login dengan email & password Anda.',
-      });
-      return;
-    }
-
-    const email = String(req.body?.email ?? '').trim();
-    const userName = String(req.body?.userName ?? '').trim() || email.split('@')[0] || 'Admin CLX';
-    const password = String(req.body?.password ?? '');
-    if (!email || password.length < 6) {
-      res.status(400).json({
-        error: 'Email wajib diisi dan password minimal 6 karakter.',
-      });
-      return;
-    }
-
-    const saved = await scmRepo.upsertOtorisasiUser({
-      no: 1,
-      email,
-      userName,
-      role: 'Chief Operating Officer / Admin',
-      passwordHash: hashPasswordScrypt(password),
-      permissions: {
-        scm: true,
-        ga: true,
-        procurement: true,
-        vm: true,
-        logistic: true,
-        approvalCOO: true,
-        approvalCFO: true,
-        configuration: true,
-      },
+    const users = await scmRepo.getOtorisasiUsers(false);
+    res.json({
+      sheetsConnected: true,
+      userCount: users.length,
     });
-
-    const token = signSessionJwt(saved);
-    setSessionCookie(req, res, token);
-    res.json({ user: saved, token, mode: 'sandbox' });
   } catch (err) {
-    console.error('Bootstrap admin error:', err);
-    res.status(500).json({ error: 'Gagal menyimpan akun admin pertama.' });
+    res.json({
+      sheetsConnected: false,
+      sheetsError: classifyGoogleSheetsError(err),
+    });
   }
 });
 
@@ -184,18 +123,14 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
 
     if (!matched) {
       res.status(401).json({
-        error: scmRepo.isLiveSheets()
-          ? 'Email atau User Name tidak ditemukan di tab Otorisasi Google Sheets.'
-          : 'Akun tidak ditemukan. Gunakan tombol Akses Cepat Sandbox di bawah atau klaim akun Admin terlebih dahulu.',
+        error: 'Email atau User Name tidak ditemukan di tab Otorisasi Google Sheets.',
       });
       return;
     }
 
     if (!matched.password) {
       res.status(401).json({
-        error: scmRepo.isLiveSheets()
-          ? 'Kolom Password di tab Otorisasi masih kosong untuk akun ini.'
-          : 'Akun sandbox ini belum memiliki password. Klik tombol Akses Cepat Sandbox di bawah atau buat password Admin terlebih dahulu.',
+        error: 'Kolom Password di tab Otorisasi masih kosong untuk akun ini.',
       });
       return;
     }
@@ -215,42 +150,10 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
 
     const token = signSessionJwt(authUser);
     setSessionCookie(req, res, token);
-    res.json({ user: authUser, token, mode: scmRepo.isLiveSheets() ? 'google-sheets' : 'sandbox' });
+    res.json({ user: authUser, token, mode: 'google-sheets' });
   } catch (err) {
     console.error('Login error:', err);
-    const { classifyGoogleSheetsError } = await import('../lib/googleSheets');
     res.status(500).json({ error: classifyGoogleSheetsError(err) });
-  }
-});
-
-apiRouter.post('/auth/demo-login', async (req: Request, res: Response) => {
-  if (scmRepo.isLiveSheets()) {
-    res.status(403).json({
-      error: 'Demo login dinonaktifkan saat terhubung ke Google Sheets produksi.',
-    });
-    return;
-  }
-  try {
-    const email = String(req.body?.email ?? '').trim().toLowerCase();
-    const users = await scmRepo.getOtorisasiUsers(false);
-    const matched = users.find((u) => u.email.toLowerCase() === email) ?? users[0];
-    if (!matched) {
-      res.status(404).json({ error: 'Akun role sandbox tidak ditemukan.' });
-      return;
-    }
-    const authUser: AuthUser = {
-      no: matched.no,
-      email: matched.email,
-      userName: matched.userName,
-      role: matched.role,
-      permissions: matched.permissions,
-    };
-    const token = signSessionJwt(authUser);
-    setSessionCookie(req, res, token);
-    res.json({ user: authUser, token, mode: 'sandbox' });
-  } catch (err) {
-    console.error('Demo login error:', err);
-    res.status(500).json({ error: 'Gagal memulai sesi sandbox.' });
   }
 });
 
@@ -273,7 +176,7 @@ apiRouter.get('/master', requireAuth, async (_req: Request, res: Response) => {
       items,
       dropdown,
       sowItems,
-      mode: scmRepo.isLiveSheets() ? 'google-sheets' : 'sandbox',
+      mode: 'google-sheets',
     });
   } catch (err) {
     console.error('Master fetch error:', err);
@@ -338,7 +241,7 @@ apiRouter.post(
       tglBerakhirKontrak: String(b.tglBerakhirKontrak ?? '').trim(),
       totalSpkAktif: 0,
       totalNilaiPo: 0,
-      ratingSla: Number(b.ratingSla) || 4.5,
+      ratingSla: Number(b.ratingSla) || 0,
       catatan: String(b.catatan ?? '').trim(),
     };
     const saved = await scmRepo.saveVendor(vendor, Boolean(b.isEdit));
@@ -520,7 +423,7 @@ apiRouter.post(
       qty,
       hargaSatuan,
       totalHarga,
-      termin: String(b.termin || 'TOP 30 Hari'),
+      termin: String(b.termin ?? '').trim(),
       approvalCfo: 'Pending',
       statusPengadaan: 'Diajukan',
       catatan: String(b.catatan ?? '').trim(),
@@ -851,7 +754,7 @@ apiRouter.get(
       const users = await scmRepo.getOtorisasiUsers(false);
       res.json({
         users,
-        mode: scmRepo.isLiveSheets() ? 'google-sheets' : 'sandbox',
+        mode: 'google-sheets',
       });
     } catch (err) {
       console.error('Users fetch error:', err);

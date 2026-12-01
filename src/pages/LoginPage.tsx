@@ -1,24 +1,19 @@
 import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { ArrowRight, KeyRound, Lock, Mail, ShieldCheck } from 'lucide-react';
+import { ArrowRight, Lock, Mail } from 'lucide-react';
 import { getDefaultRouteForUser } from '../../lib/rbac';
-import type { AuthUser } from '../../lib/types';
 import { useAuth } from '../context/AuthContext';
 import { apiFetch } from '../utils/apiClient';
 import { COMPANY_LOGO_PATH } from '../utils/pdfGenerator';
 
 export function LoginPage() {
-  const { user, login, demoLogin, bootstrapAdmin } = useAuth();
+  const { user, login } = useAuth();
   const navigate = useNavigate();
 
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
-  const [claimMode, setClaimMode] = useState(false);
-  const [claimName, setClaimName] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
-  const [sandboxRoles, setSandboxRoles] = useState<AuthUser[]>([]);
-  const [hasClaimedPassword, setHasClaimedPassword] = useState(true);
   const [sheetsError, setSheetsError] = useState('');
   const [sheetsUserCount, setSheetsUserCount] = useState<number | null>(null);
 
@@ -30,21 +25,13 @@ export function LoginPage() {
 
   useEffect(() => {
     apiFetch<{
-      enabled: boolean;
-      hasClaimedPassword?: boolean;
-      users: AuthUser[];
-      sheetsConnected?: boolean;
+      sheetsConnected: boolean;
       sheetsError?: string;
       userCount?: number;
-    }>('/api/auth/sandbox-roles')
+    }>('/api/auth/status')
       .then((res) => {
-        if (res.enabled) {
-          setSandboxRoles(res.users);
-          setHasClaimedPassword(Boolean(res.hasClaimedPassword));
-        } else {
-          if (res.sheetsError) setSheetsError(res.sheetsError);
-          if (typeof res.userCount === 'number') setSheetsUserCount(res.userCount);
-        }
+        if (res.sheetsError) setSheetsError(res.sheetsError);
+        if (typeof res.userCount === 'number') setSheetsUserCount(res.userCount);
       })
       .catch(() => {});
   }, []);
@@ -54,25 +41,10 @@ export function LoginPage() {
     setError('');
     setSubmitting(true);
     try {
-      const signedIn = claimMode
-        ? await bootstrapAdmin(identifier, claimName, password)
-        : await login(identifier, password);
+      const signedIn = await login(identifier, password);
       navigate(getDefaultRouteForUser(signedIn), { replace: true });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Login gagal.');
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleSandboxLogin = async (email: string) => {
-    setError('');
-    setSubmitting(true);
-    try {
-      const signedIn = await demoLogin(email);
-      navigate(getDefaultRouteForUser(signedIn), { replace: true });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Gagal masuk ke sesi sandbox.');
     } finally {
       setSubmitting(false);
     }
@@ -100,8 +72,8 @@ export function LoginPage() {
             Sistem SCM Terintegrasi E2E Monitoring CLX Project
           </h1>
           <p className="text-sm leading-relaxed text-blue-100/90">
-            Platform operasional end-to-end mulai dari Work Order, penerbitan SPK (Turnkey &
-            Mandiri), Procurement & Rekap DB PO, Kesiapan Site GA, Logistik Pengiriman, hingga
+            Platform operasional end-to-end mulai dari Work Order, penerbitan SPK (CLX &
+            Turnkey), Procurement & Rekap DB PO, Kesiapan Site GA, Logistik Pengiriman, hingga
             Goods Receipt dan pemisahan stok Material Project & GA berbasis Google Sheets real-time.
           </p>
           <div className="grid grid-cols-2 gap-4 pt-4 text-xs text-blue-50/90 sm:grid-cols-3">
@@ -110,7 +82,7 @@ export function LoginPage() {
               <div className="mt-1 text-blue-100/80">Kontrol akses per divisi & approval COO/CFO</div>
             </div>
             <div className="rounded-lg border border-white/15 bg-white/10 p-3">
-              <div className="font-semibold text-white">SPK Turnkey / Mandiri</div>
+              <div className="font-semibold text-white">SPK CLX / Turnkey</div>
               <div className="mt-1 text-blue-100/80">Auto-lock pengadaan & logistik otomatis</div>
             </div>
             <div className="rounded-lg border border-white/15 bg-white/10 p-3 col-span-2 sm:col-span-1">
@@ -129,13 +101,9 @@ export function LoginPage() {
       <div className="flex items-center justify-center bg-[#F7F9FC] p-6 sm:p-12">
         <div className="w-full max-w-md space-y-5 rounded-2xl border border-slate-200 bg-white p-7 shadow-sm">
           <div>
-            <h2 className="text-xl font-bold text-slate-900">
-              {claimMode ? 'Aktivasi Akun Admin Pertama' : 'Masuk ke Sistem SCM'}
-            </h2>
+            <h2 className="text-xl font-bold text-slate-900">Masuk ke Sistem SCM</h2>
             <p className="mt-1 text-xs text-slate-500">
-              {claimMode
-                ? 'Buat password Admin lokal Anda sebelum menghubungkan Google Sheets.'
-                : 'Gunakan Email atau User Name yang terdaftar pada tab Otorisasi.'}
+              Gunakan Email atau User Name yang terdaftar pada tab Otorisasi.
             </p>
           </div>
 
@@ -155,27 +123,6 @@ export function LoginPage() {
             </div>
           )}
 
-          {sandboxRoles.length > 0 && !hasClaimedPassword && !claimMode && (
-            <div className="rounded-xl border border-[#D7E3F0] bg-[#EFF5FB] px-3.5 py-2.5 text-xs text-[#0F4C81]">
-              <div className="font-semibold">Mode Sandbox Aktif (Google Sheets belum dikonfigurasi)</div>
-              <p className="mt-0.5 text-[11px] text-slate-700">
-                Klik langsung salah satu profil di bagian <strong>Akses Cepat Sandbox</strong> di
-                bawah, atau{' '}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setError('');
-                    setClaimMode(true);
-                  }}
-                  className="font-semibold underline hover:text-[#0A365C]"
-                >
-                  buat password Admin baru di sini
-                </button>
-                .
-              </p>
-            </div>
-          )}
-
           {error && (
             <div
               role="alert"
@@ -186,36 +133,19 @@ export function LoginPage() {
           )}
 
           <form onSubmit={handleSubmit} className="space-y-4">
-            {claimMode && (
-              <div>
-                <label htmlFor="claim-name" className="mb-1.5 block text-xs font-semibold text-slate-700">
-                  Nama Lengkap Admin
-                </label>
-                <input
-                  id="claim-name"
-                  type="text"
-                  required
-                  value={claimName}
-                  onChange={(e) => setClaimName(e.target.value)}
-                  placeholder="Nama Anda"
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-900 focus:border-[#0F4C81] focus:outline-none focus:ring-2 focus:ring-[#0F4C81]/15"
-                />
-              </div>
-            )}
-
             <div>
               <label htmlFor="login-identifier" className="mb-1.5 block text-xs font-semibold text-slate-700">
-                {claimMode ? 'Email Admin' : 'Email atau User Name'}
+                Email atau User Name
               </label>
               <div className="relative">
                 <Mail className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
                 <input
                   id="login-identifier"
-                  type={claimMode ? 'email' : 'text'}
+                  type="text"
                   required
                   value={identifier}
                   onChange={(e) => setIdentifier(e.target.value)}
-                  placeholder="nama@clx-project.id"
+                  placeholder="Email atau User Name"
                   className="w-full rounded-lg border border-slate-300 bg-white py-2.5 pl-9 pr-3 text-sm text-slate-900 focus:border-[#0F4C81] focus:outline-none focus:ring-2 focus:ring-[#0F4C81]/15"
                 />
               </div>
@@ -223,7 +153,7 @@ export function LoginPage() {
 
             <div>
               <label htmlFor="login-password" className="mb-1.5 block text-xs font-semibold text-slate-700">
-                {claimMode ? 'Password Baru (min. 6 karakter)' : 'Password'}
+                Password
               </label>
               <div className="relative">
                 <Lock className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
@@ -231,7 +161,7 @@ export function LoginPage() {
                   id="login-password"
                   type="password"
                   required
-                  minLength={claimMode ? 6 : 1}
+                  minLength={1}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="Masukkan password"
@@ -245,56 +175,10 @@ export function LoginPage() {
               disabled={submitting}
               className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#0F4C81] px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#0A365C] disabled:opacity-60"
             >
-              <span>
-                {submitting
-                  ? 'Memproses...'
-                  : claimMode
-                    ? 'Simpan Password & Masuk'
-                    : 'Masuk'}
-              </span>
+              <span>{submitting ? 'Memproses...' : 'Masuk'}</span>
               <ArrowRight className="h-4 w-4" />
             </button>
-
-            {claimMode && (
-              <button
-                type="button"
-                onClick={() => {
-                  setError('');
-                  setClaimMode(false);
-                }}
-                className="flex w-full items-center justify-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900"
-              >
-                <KeyRound className="h-3.5 w-3.5" />
-                <span>Kembali ke form login biasa</span>
-              </button>
-            )}
           </form>
-
-          {sandboxRoles.length > 0 && (
-            <div className="border-t border-slate-200 pt-5">
-              <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-slate-700">
-                <ShieldCheck className="h-4 w-4 text-[#0F4C81]" />
-                <span>Akses Cepat Sandbox (Tanpa Password)</span>
-              </div>
-              <p className="mb-3 text-[11px] text-slate-500">
-                Klik profil peran di bawah ini untuk langsung masuk dan menguji hak akses RBAC:
-              </p>
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                {sandboxRoles.map((roleUser) => (
-                  <button
-                    key={roleUser.email}
-                    type="button"
-                    disabled={submitting}
-                    onClick={() => handleSandboxLogin(roleUser.email)}
-                    className="flex flex-col items-start rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-left transition-colors hover:border-[#0F4C81] hover:bg-[#EFF5FB]"
-                  >
-                    <span className="text-xs font-semibold text-slate-900">{roleUser.userName}</span>
-                    <span className="text-[11px] text-slate-500">{roleUser.role}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
         </div>
       </div>
     </div>
