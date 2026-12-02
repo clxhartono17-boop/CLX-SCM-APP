@@ -966,22 +966,27 @@ async function readSheetFormulas(range) {
   });
   return (res.data.values ?? []).map((row) => row.map((cell) => String(cell ?? "")));
 }
-async function appendSheetRow(tabRange, values) {
+async function appendSheetRows(tabRange, rows) {
+  if (rows.length === 0) return;
   const ctx = requireSheetsClient();
-  const safeValues = values.map((v) => sanitizeSheetCellValue(v));
+  const safeRows = rows.map((row) => row.map((v) => sanitizeSheetCellValue(v)));
   await ctx.client.spreadsheets.values.append({
     spreadsheetId: ctx.sheetId,
     range: tabRange,
     valueInputOption: "USER_ENTERED",
     insertDataOption: "INSERT_ROWS",
-    requestBody: { values: [safeValues] }
+    requestBody: { values: safeRows }
   });
   const tabName = tabRange.split("!")[0] ?? tabRange;
   invalidateSheetCache(tabName);
 }
-async function appendSheetRowOptional(tabRange, values) {
+async function appendSheetRow(tabRange, values) {
+  await appendSheetRows(tabRange, [values]);
+}
+async function appendSheetRowsOptional(tabRange, rows) {
+  if (rows.length === 0) return true;
   try {
-    await appendSheetRow(tabRange, values);
+    await appendSheetRows(tabRange, rows);
     return true;
   } catch (err) {
     const msg = err instanceof Error ? err.message.toLowerCase() : String(err ?? "").toLowerCase();
@@ -990,6 +995,9 @@ async function appendSheetRowOptional(tabRange, values) {
     }
     throw err;
   }
+}
+async function appendSheetRowOptional(tabRange, values) {
+  return appendSheetRowsOptional(tabRange, [values]);
 }
 async function updateSheetRowSafe(tabName, rowNumber1Based, endColLetter, values, keyCheck) {
   const ctx = requireSheetsClient();
@@ -1984,6 +1992,8 @@ var scmRepo = {
       this.getMasterItems()
     ]);
     const records = [];
+    const opnameRows = [];
+    const mutasiRows = [];
     for (const input of inputs) {
       const isGa = input.kategori === "GA";
       const tabName = isGa ? "Stock GA" : "Stock Management";
@@ -1996,7 +2006,8 @@ var scmRepo = {
       }
       await this.upsertStockItem(tabName, result.updatedItem);
       const rec = result.opnameRecord;
-      await appendSheetRow(`'${STOCK_OPNAME_TAB}'!A1:N`, [
+      records.push(rec);
+      opnameRows.push([
         rec.idOpname,
         rec.tglOpname,
         rec.kategori,
@@ -2012,7 +2023,7 @@ var scmRepo = {
         rec.petugas,
         rec.catatan
       ]);
-      await appendSheetRowOptional("'Mutasi Stok'!A1:I", [
+      mutasiRows.push([
         rec.tglOpname,
         tabName,
         rec.kodeMaterial,
@@ -2023,8 +2034,9 @@ var scmRepo = {
         rec.idOpname,
         rec.petugas
       ]);
-      records.push(rec);
     }
+    await appendSheetRows(`'${STOCK_OPNAME_TAB}'!A1:N`, opnameRows);
+    await appendSheetRowsOptional("'Mutasi Stok'!A1:I", mutasiRows);
     invalidateSheetCache("Stock Management");
     invalidateSheetCache("Stock GA");
     invalidateSheetCache(STOCK_OPNAME_TAB);

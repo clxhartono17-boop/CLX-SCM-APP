@@ -339,26 +339,35 @@ async function readSheetFormulas(range: string): Promise<string[][]> {
   return (res.data.values ?? []).map((row) => row.map((cell) => String(cell ?? '')));
 }
 
-async function appendSheetRow(tabRange: string, values: Array<string | number>): Promise<void> {
+async function appendSheetRows(
+  tabRange: string,
+  rows: Array<Array<string | number>>
+): Promise<void> {
+  if (rows.length === 0) return;
   const ctx = requireSheetsClient();
-  const safeValues = values.map((v) => sanitizeSheetCellValue(v));
+  const safeRows = rows.map((row) => row.map((v) => sanitizeSheetCellValue(v)));
   await ctx.client.spreadsheets.values.append({
     spreadsheetId: ctx.sheetId,
     range: tabRange,
     valueInputOption: 'USER_ENTERED',
     insertDataOption: 'INSERT_ROWS',
-    requestBody: { values: [safeValues] },
+    requestBody: { values: safeRows },
   });
   const tabName = tabRange.split('!')[0] ?? tabRange;
   invalidateSheetCache(tabName);
 }
 
-async function appendSheetRowOptional(
+async function appendSheetRow(tabRange: string, values: Array<string | number>): Promise<void> {
+  await appendSheetRows(tabRange, [values]);
+}
+
+async function appendSheetRowsOptional(
   tabRange: string,
-  values: Array<string | number>
+  rows: Array<Array<string | number>>
 ): Promise<boolean> {
+  if (rows.length === 0) return true;
   try {
-    await appendSheetRow(tabRange, values);
+    await appendSheetRows(tabRange, rows);
     return true;
   } catch (err) {
     const msg = err instanceof Error ? err.message.toLowerCase() : String(err ?? '').toLowerCase();
@@ -367,6 +376,13 @@ async function appendSheetRowOptional(
     }
     throw err;
   }
+}
+
+async function appendSheetRowOptional(
+  tabRange: string,
+  values: Array<string | number>
+): Promise<boolean> {
+  return appendSheetRowsOptional(tabRange, [values]);
 }
 
 interface RowKeyCheck {
@@ -1560,6 +1576,8 @@ export const scmRepo = {
     ]);
 
     const records: StockOpnameRecord[] = [];
+    const opnameRows: Array<Array<string | number>> = [];
+    const mutasiRows: Array<Array<string | number>> = [];
 
     for (const input of inputs) {
       const isGa = input.kategori === 'GA';
@@ -1576,9 +1594,10 @@ export const scmRepo = {
       // 1. Update Stok Awal = Hasil Opname (Qty Masuk = 0, Qty Keluar = 0)
       await this.upsertStockItem(tabName, result.updatedItem);
 
-      // 2. Catat histori ke tab "Stock Opname"
       const rec = result.opnameRecord;
-      await appendSheetRow(`'${STOCK_OPNAME_TAB}'!A1:N`, [
+      records.push(rec);
+
+      opnameRows.push([
         rec.idOpname,
         rec.tglOpname,
         rec.kategori,
@@ -1595,8 +1614,7 @@ export const scmRepo = {
         rec.catatan,
       ]);
 
-      // 3. Catat ke tab Mutasi Stok (jika ada)
-      await appendSheetRowOptional("'Mutasi Stok'!A1:I", [
+      mutasiRows.push([
         rec.tglOpname,
         tabName,
         rec.kodeMaterial,
@@ -1607,9 +1625,13 @@ export const scmRepo = {
         rec.idOpname,
         rec.petugas,
       ]);
-
-      records.push(rec);
     }
+
+    // 2. Catat semua histori ke tab "Stock Opname" dalam 1 batch
+    await appendSheetRows(`'${STOCK_OPNAME_TAB}'!A1:N`, opnameRows);
+
+    // 3. Catat semua mutasi ke tab "Mutasi Stok" (jika ada) dalam 1 batch
+    await appendSheetRowsOptional("'Mutasi Stok'!A1:I", mutasiRows);
 
     invalidateSheetCache('Stock Management');
     invalidateSheetCache('Stock GA');
