@@ -34,7 +34,7 @@ export interface SessionPayload {
   exp: number;
 }
 
-export function signSessionJwt(user: AuthUser, ttlSeconds = 60 * 60 * 12): string {
+export function signSessionJwt(user: AuthUser, ttlSeconds = 60 * 60 * 2): string {
   const header = base64UrlEncode(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
   const now = Math.floor(Date.now() / 1000);
   const payload: SessionPayload = {
@@ -130,17 +130,25 @@ function isHttpsRequest(req: Request): boolean {
   return Boolean(req.secure);
 }
 
+function isCrossSiteFrameRequest(req: Request): boolean {
+  const secFetchSite = req.headers['sec-fetch-site'];
+  return typeof secFetchSite === 'string' && secFetchSite.toLowerCase() === 'cross-site';
+}
+
 export function setSessionCookie(req: Request, res: Response, token: string): void {
   const https = isHttpsRequest(req);
-  const maxAge = 60 * 60 * 12;
+  const crossSite = isCrossSiteFrameRequest(req);
+  const maxAge = 60 * 60 * 2;
   const parts = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
     `Max-Age=${maxAge}`,
   ];
-  if (https) {
+  if (https && crossSite) {
     parts.push('SameSite=None', 'Secure', 'Partitioned');
+  } else if (https) {
+    parts.push('SameSite=Lax', 'Secure');
   } else {
     parts.push('SameSite=Lax');
   }
@@ -149,14 +157,17 @@ export function setSessionCookie(req: Request, res: Response, token: string): vo
 
 export function clearSessionCookie(req: Request, res: Response): void {
   const https = isHttpsRequest(req);
+  const crossSite = isCrossSiteFrameRequest(req);
   const parts = [
     `${SESSION_COOKIE_NAME}=`,
     'Path=/',
     'HttpOnly',
     'Max-Age=0',
   ];
-  if (https) {
+  if (https && crossSite) {
     parts.push('SameSite=None', 'Secure', 'Partitioned');
+  } else if (https) {
+    parts.push('SameSite=Lax', 'Secure');
   } else {
     parts.push('SameSite=Lax');
   }

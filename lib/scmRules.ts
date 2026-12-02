@@ -49,7 +49,7 @@ export function validateSpkRules(
     return {
       valid: false,
       normalizedMetode: metodeSpk,
-      error: 'Untuk Tipe SPK Cons, Kategori / Metode SPK wajib dipilih: CLX atau Turnkey.',
+      error: 'Untuk Tipe SPK Cons, Kategori / Metode SPK wajib dipilih: CLX, Mandiri, atau Turnkey.',
     };
   }
   return { valid: true, normalizedMetode: metodeSpk };
@@ -96,16 +96,23 @@ export function calculatePoLineTotal(qty: number, unitPrice: number): number {
   return Math.round(safeQty * safePrice);
 }
 
-export function calculatePoTaxSummary(totalNilaiPo: number) {
+export function getConfiguredPpnRate(): number {
+  const raw = Number(process.env.PPN_RATE);
+  if (Number.isFinite(raw) && raw >= 0 && raw <= 1) return raw;
+  return 0.11;
+}
+
+export function calculatePoTaxSummary(totalNilaiPo: number, ppnRate = getConfiguredPpnRate()) {
   const subtotal = Math.max(0, Math.round(totalNilaiPo));
-  const ppn11 = Math.round(subtotal * 0.11);
+  const ppn11 = Math.round(subtotal * ppnRate);
   const grandTotal = subtotal + ppn11;
   return { subtotal, ppn11, grandTotal };
 }
 
 export function aggregateDbPoRecords(
   procurements: ProcurementRecord[],
-  existingMeta: Map<string, Partial<DbPoRecord>> = new Map()
+  existingMeta: Map<string, Partial<DbPoRecord>> = new Map(),
+  goodsReceipts: GoodsReceiptRecord[] = []
 ): DbPoRecord[] {
   const groups = new Map<string, ProcurementRecord[]>();
   for (const row of procurements) {
@@ -115,12 +122,29 @@ export function aggregateDbPoRecords(
     groups.set(row.noPo, list);
   }
 
+  const grReceivedByPo = new Map<string, number>();
+  for (const gr of goodsReceipts) {
+    if (
+      gr.noPo &&
+      (gr.statusPenerimaan === 'Diterima Penuh' || gr.statusPenerimaan === 'Diterima Sebagian')
+    ) {
+      grReceivedByPo.set(gr.noPo, (grReceivedByPo.get(gr.noPo) ?? 0) + gr.qtyDiterima);
+    }
+  }
+
   const results: DbPoRecord[] = [];
   for (const [noPo, items] of groups.entries()) {
     const first = items[0];
     const totalNilaiPo = items.reduce((acc, item) => acc + item.totalHarga, 0);
+    const totalQtyPo = items.reduce((acc, item) => acc + item.qty, 0);
+    const totalQtyReceived = grReceivedByPo.get(noPo) ?? 0;
     const { ppn11, grandTotal } = calculatePoTaxSummary(totalNilaiPo);
     const meta = existingMeta.get(noPo);
+
+    let derivedStatus: DbPoRecord['statusPo'] = meta?.statusPo ?? 'Open';
+    if (meta?.statusPo !== 'Cancelled' && goodsReceipts.length > 0 && totalQtyReceived > 0) {
+      derivedStatus = totalQtyReceived >= totalQtyPo ? 'Closed' : 'Partial GR';
+    }
 
     results.push({
       noPo,
@@ -136,7 +160,7 @@ export function aggregateDbPoRecords(
       grandTotal,
       termin: first.termin,
       approvalCfo: meta?.approvalCfo ?? first.approvalCfo,
-      statusPo: meta?.statusPo ?? 'Open',
+      statusPo: derivedStatus,
       linkPdfPo: meta?.linkPdfPo ?? '',
       catatan: meta?.catatan ?? first.catatan ?? '',
     });
@@ -268,7 +292,9 @@ export function computeVendorDynamicMetrics(
   return vendors.map((vendor) => {
     const activeSpkCount = spks.filter(
       (s) =>
-        s.mitra.toLowerCase() === vendor.namaVendor.toLowerCase() &&
+        (s.idVendor
+          ? s.idVendor === vendor.idVendor
+          : s.mitra.toLowerCase() === vendor.namaVendor.toLowerCase()) &&
         (s.statusSpk === 'Aktif' || s.statusSpk === 'Active')
     ).length;
     const totalPoValue = procurements
@@ -283,6 +309,13 @@ export function computeVendorDynamicMetrics(
   });
 }
 
+function isIsoDateOnOrBefore(a: string, b: string): boolean {
+  const ta = Date.parse(a);
+  const tb = Date.parse(b);
+  if (Number.isNaN(ta) || Number.isNaN(tb)) return a <= b;
+  return ta <= tb;
+}
+
 export function computeDashboardSummary(params: {
   sites: QuerySite[];
   spks: SpkRecord[];
@@ -291,20 +324,39 @@ export function computeDashboardSummary(params: {
   goodsReceipts: GoodsReceiptRecord[];
   stockProject: StockRecord[];
   stockGa: StockRecord[];
+  todayIso?: string;
 }): DashboardSummary {
   const { sites, spks, procurements, logistics, goodsReceipts, stockProject, stockGa } = params;
+  const todayIso = params.todayIso ?? new Date().toISOString().slice(0, 10);
 
   const totalNilaiPoProcurement = procurements.reduce((sum, p) => sum + p.totalHarga, 0);
 
-  const shippableDeliveries = logistics.filter(
+  const effectiveLogistics = logistics.map((l) => {
+    if (
+      l.statusPengiriman !== 'Tiba di Site' &&
+      l.statusPengiriman !== 'Tidak Perlu Kirim (Turnkey)' &&
+      l.estimasiTiba &&
+      l.estimasiTiba !== '-' &&
+      !isIsoDateOnOrBefore(todayIso, l.estimasiTiba)
+    ) {
+      return { ...l, statusPengiriman: 'Terlambat' as const };
+    }
+    return l;
+  });
+
+  const shippableDeliveries = effectiveLogistics.filter(
     (l) => l.statusPengiriman !== 'Tidak Perlu Kirim (Turnkey)'
   );
-  const onTimeOrDelivered = shippableDeliveries.filter(
-    (l) => l.statusPengiriman === 'Tiba di Site'
-  ).length;
+  const arrivedDeliveries = shippableDeliveries.filter((l) => l.statusPengiriman === 'Tiba di Site');
+  const onTimeCount = arrivedDeliveries.filter((l) => {
+    if (l.tglTibaAktual && l.tglTibaAktual !== '-' && l.estimasiTiba && l.estimasiTiba !== '-') {
+      return isIsoDateOnOrBefore(l.tglTibaAktual, l.estimasiTiba);
+    }
+    return true;
+  }).length;
   const tingkatKetepatanPengiriman =
     shippableDeliveries.length > 0
-      ? Math.round((onTimeOrDelivered / shippableDeliveries.length) * 100)
+      ? Math.round((onTimeCount / shippableDeliveries.length) * 100)
       : 100;
 
   const woCount = sites.filter((s) => Boolean(s.ssWoNumber || s.consWoNumber)).length;
@@ -318,11 +370,11 @@ export function computeDashboardSummary(params: {
   };
 
   const deliveryStatusCounts = {
-    'Tiba di Site': logistics.filter((l) => l.statusPengiriman === 'Tiba di Site').length,
-    'Dalam Pengiriman': logistics.filter((l) => l.statusPengiriman === 'Dalam Pengiriman').length,
-    'Menunggu Pickup': logistics.filter((l) => l.statusPengiriman === 'Menunggu Pickup').length,
-    Terlambat: logistics.filter((l) => l.statusPengiriman === 'Terlambat').length,
-    Turnkey: logistics.filter((l) => l.statusPengiriman === 'Tidak Perlu Kirim (Turnkey)').length,
+    'Tiba di Site': effectiveLogistics.filter((l) => l.statusPengiriman === 'Tiba di Site').length,
+    'Dalam Pengiriman': effectiveLogistics.filter((l) => l.statusPengiriman === 'Dalam Pengiriman').length,
+    'Menunggu Pickup': effectiveLogistics.filter((l) => l.statusPengiriman === 'Menunggu Pickup').length,
+    Terlambat: effectiveLogistics.filter((l) => l.statusPengiriman === 'Terlambat').length,
+    Turnkey: effectiveLogistics.filter((l) => l.statusPengiriman === 'Tidak Perlu Kirim (Turnkey)').length,
   };
 
   const consSpks = spks.filter((s) => s.tipeSpk === 'Cons');

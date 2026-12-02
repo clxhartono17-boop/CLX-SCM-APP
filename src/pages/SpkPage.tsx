@@ -201,6 +201,9 @@ export function SpkPage() {
     setSavingMode(downloadPdfAfterSave ? 'save-pdf' : 'save');
     setError('');
     try {
+      const matchedVendor = vendors.find(
+        (v) => v.namaVendor.trim().toLowerCase() === mitra.trim().toLowerCase()
+      );
       const res = await apiFetch<{ spk: SpkRecord }>('/api/spk', {
         method: 'POST',
         body: JSON.stringify({
@@ -213,6 +216,7 @@ export function SpkPage() {
           tipeCharger: autoFilled.tipeCharger,
           epcName: autoFilled.epcName,
           mitra,
+          idVendor: matchedVendor?.idVendor ?? '',
           nilaiSpk,
           metodeSpk: tipeSpk === 'Survey' ? 'N/A' : metodeSpk,
           proyek,
@@ -258,9 +262,9 @@ export function SpkPage() {
   const handleApprove = async (targetNoSpk: string, decision: 'Approved' | 'Rejected') => {
     setError('');
     try {
-      await apiFetch(`/api/spk/${encodeURIComponent(targetNoSpk)}/approve`, {
+      await apiFetch('/api/spk/approve', {
         method: 'POST',
-        body: JSON.stringify({ decision }),
+        body: JSON.stringify({ noSpk: targetNoSpk, decision }),
       });
       await loadAll();
     } catch (err) {

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import {
   clearSessionCookie,
@@ -6,7 +7,12 @@ import {
   signSessionJwt,
   verifyPassword,
 } from '../lib/auth';
-import { classifyGoogleSheetsError, scmRepo } from '../lib/googleSheets';
+import {
+  classifyGoogleSheetsError,
+  formatMissingGoogleSheetsEnvMessage,
+  getMissingGoogleSheetsEnvVars,
+  scmRepo,
+} from '../lib/googleSheets';
 import {
   canAdjustStock,
   canApproveCFO,
@@ -16,6 +22,7 @@ import {
   canEditProcurement,
   canEditSpk,
   canEditVendors,
+  isAdminRole,
   sanitizePermissions,
 } from '../lib/rbac';
 import {
@@ -36,9 +43,43 @@ import type {
   StockRecord,
   VendorRecord,
 } from '../lib/types';
-import { requireAuth, requireCsrfOrigin, requireModule } from './middleware';
+import { requireAuth, requireCsrfOrigin, requireModule, resolveLiveSessionUser } from './middleware';
 
 export const apiRouter = express.Router();
+
+const LOGIN_RATE_WINDOW_MS = 5 * 60 * 1000;
+const LOGIN_MAX_FAILURES = 15;
+const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+
+function getClientKey(req: Request): string {
+  const fwd = req.headers['x-forwarded-for'];
+  const ip = (typeof fwd === 'string' ? fwd.split(',')[0] : req.ip || 'unknown').trim();
+  return ip;
+}
+
+function isLoginRateLimited(key: string): boolean {
+  const entry = loginAttempts.get(key);
+  if (!entry) return false;
+  if (Date.now() > entry.resetAt) {
+    loginAttempts.delete(key);
+    return false;
+  }
+  return entry.count >= LOGIN_MAX_FAILURES;
+}
+
+function recordLoginFailure(key: string): void {
+  const now = Date.now();
+  const entry = loginAttempts.get(key);
+  if (!entry || now > entry.resetAt) {
+    loginAttempts.set(key, { count: 1, resetAt: now + LOGIN_RATE_WINDOW_MS });
+  } else {
+    entry.count += 1;
+  }
+}
+
+function clearLoginFailures(key: string): void {
+  loginAttempts.delete(key);
+}
 
 function safeAsync(
   fn: (req: Request, res: Response, next: NextFunction) => Promise<void>
@@ -53,19 +94,20 @@ apiRouter.use(requireCsrfOrigin);
 
 // Health & Mode check
 apiRouter.get('/health', (_req: Request, res: Response) => {
+  const missingEnvVars = getMissingGoogleSheetsEnvVars();
   res.json({
     ok: true,
     mode: 'google-sheets',
     configured: scmRepo.isLiveSheets(),
+    missingEnvVars,
   });
 });
 
 // Authentication Routes
 apiRouter.get('/auth/me', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const { extractSessionFromRequest } = await import('../lib/auth');
-    const session = extractSessionFromRequest(req);
-    if (!session) {
+    const liveUser = await resolveLiveSessionUser(req);
+    if (!liveUser) {
       res.json({
         authenticated: false,
         user: null,
@@ -75,7 +117,7 @@ apiRouter.get('/auth/me', async (req: Request, res: Response, next: NextFunction
     }
     res.json({
       authenticated: true,
-      user: session.user,
+      user: liveUser,
       mode: 'google-sheets',
     });
   } catch (err) {
@@ -87,8 +129,8 @@ apiRouter.get('/auth/status', async (_req: Request, res: Response) => {
   if (!scmRepo.isLiveSheets()) {
     res.json({
       sheetsConnected: false,
-      sheetsError:
-        'Google Sheets belum dikonfigurasi. Pastikan GOOGLE_SHEET_ID, GOOGLE_SERVICE_ACCOUNT_EMAIL, dan GOOGLE_PRIVATE_KEY sudah diatur.',
+      sheetsError: formatMissingGoogleSheetsEnvMessage(),
+      missingEnvVars: getMissingGoogleSheetsEnvVars(),
     });
     return;
   }
@@ -108,6 +150,14 @@ apiRouter.get('/auth/status', async (_req: Request, res: Response) => {
 
 apiRouter.post('/auth/login', async (req: Request, res: Response) => {
   try {
+    const clientKey = getClientKey(req);
+    if (isLoginRateLimited(clientKey)) {
+      res.status(429).json({
+        error: 'Terlalu banyak percobaan login gagal. Silakan tunggu 5 menit sebelum mencoba lagi.',
+      });
+      return;
+    }
+
     const identifier = String(req.body?.identifier ?? '').trim().toLowerCase();
     const password = String(req.body?.password ?? '');
     if (!identifier || !password) {
@@ -115,20 +165,29 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
       return;
     }
 
-    const users = await scmRepo.getOtorisasiUsers(true);
+    const users = await scmRepo.getOtorisasiUsers(true, false);
     const matched = users.find(
       (u) =>
         u.email.toLowerCase() === identifier || u.userName.toLowerCase() === identifier
     );
 
     if (!matched) {
+      recordLoginFailure(clientKey);
       res.status(401).json({
         error: 'Email atau User Name tidak ditemukan di tab Otorisasi Google Sheets.',
       });
       return;
     }
 
+    if (matched.active === false) {
+      res.status(403).json({
+        error: 'Akun Anda berstatus Non-Aktif di tab Otorisasi. Hubungi Admin untuk mengaktifkan.',
+      });
+      return;
+    }
+
     if (!matched.password) {
+      recordLoginFailure(clientKey);
       res.status(401).json({
         error: 'Kolom Password di tab Otorisasi masih kosong untuk akun ini.',
       });
@@ -136,8 +195,22 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
     }
 
     if (!verifyPassword(password, matched.password)) {
+      recordLoginFailure(clientKey);
       res.status(401).json({ error: 'Password tidak sesuai. Silakan periksa kembali.' });
       return;
+    }
+
+    clearLoginFailures(clientKey);
+
+    if (
+      process.env.MIGRATE_PASSWORDS_TO_SCRYPT === 'true' &&
+      !matched.password.startsWith('scrypt$')
+    ) {
+      try {
+        await scmRepo.migrateUserPasswordHash(matched.email, hashPasswordScrypt(password));
+      } catch (migErr) {
+        console.warn('Password migration skipped:', migErr);
+      }
     }
 
     const authUser: AuthUser = {
@@ -145,11 +218,13 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
       email: matched.email,
       userName: matched.userName,
       role: matched.role,
+      active: true,
       permissions: matched.permissions,
     };
 
     const token = signSessionJwt(authUser);
     setSessionCookie(req, res, token);
+    void scmRepo.appendAuditLog(authUser.email, authUser.role, 'LOGIN', authUser.email, 'Login sukses');
     res.json({ user: authUser, token, mode: 'google-sheets' });
   } catch (err) {
     console.error('Login error:', err);
@@ -183,6 +258,17 @@ apiRouter.get('/master', requireAuth, async (_req: Request, res: Response) => {
     res.status(500).json({ error: 'Gagal membaca data master dari Google Sheets.' });
   }
 });
+
+apiRouter.get(
+  '/sites',
+  requireAuth,
+  safeAsync(async (req: Request, res: Response) => {
+    const q = String(req.query.q ?? '');
+    const limit = Number(req.query.limit) || 50;
+    const result = await scmRepo.searchQuerySites(q, limit);
+    res.json(result);
+  })
+);
 
 // SCM Dashboard
 apiRouter.get(
@@ -321,7 +407,59 @@ apiRouter.post(
     };
 
     const saved = await scmRepo.saveSpk(spk, Boolean(b.isEdit));
+    void scmRepo.appendAuditLog(
+      req.authUser!.email,
+      req.authUser!.role,
+      b.isEdit ? 'SPK_UPDATE' : 'SPK_CREATE',
+      saved.noSpk,
+      `Site=${saved.siteId}, Mitra=${saved.mitra}, Metode=${saved.metodeSpk}`
+    );
     res.json({ spk: saved });
+  })
+);
+
+async function handleSpkApprove(req: Request, res: Response, noSpkRaw: string): Promise<void> {
+  if (!canApproveCOO(req.authUser!)) {
+    res.status(403).json({
+      error: 'Hanya user dengan Hak Akses/Approval COO yang dapat menyetujui atau menolak SPK.',
+    });
+    return;
+  }
+  const noSpk = noSpkRaw.trim();
+  if (!noSpk) {
+    res.status(400).json({ error: 'No. SPK wajib disertakan.' });
+    return;
+  }
+  const decision = req.body?.decision === 'Rejected' ? 'Rejected' : 'Approved';
+  const spks = await scmRepo.getSpks();
+  const target = spks.find((s) => s.noSpk === noSpk);
+  if (!target) {
+    res.status(404).json({ error: 'SPK tidak ditemukan.' });
+    return;
+  }
+
+  const updated: SpkRecord = {
+    ...target,
+    approvalCso: decision,
+    statusSpk: decision === 'Approved' ? 'Aktif' : 'Dibatalkan',
+  };
+  await scmRepo.saveSpk(updated, true);
+  void scmRepo.appendAuditLog(
+    req.authUser!.email,
+    req.authUser!.role,
+    decision === 'Approved' ? 'SPK_APPROVE' : 'SPK_REJECT',
+    updated.noSpk,
+    `Status=${updated.statusSpk}`
+  );
+  res.json({ spk: updated });
+}
+
+apiRouter.post(
+  '/spk/approve',
+  requireAuth,
+  requireModule('spk'),
+  safeAsync(async (req: Request, res: Response) => {
+    await handleSpkApprove(req, res, String(req.body?.noSpk ?? ''));
   })
 );
 
@@ -330,28 +468,7 @@ apiRouter.post(
   requireAuth,
   requireModule('spk'),
   safeAsync(async (req: Request, res: Response) => {
-    if (!canApproveCOO(req.authUser!)) {
-      res.status(403).json({
-        error: 'Hanya user dengan Hak Akses/Approval COO yang dapat menyetujui atau menolak SPK.',
-      });
-      return;
-    }
-    const noSpk = decodeURIComponent(req.params.noSpk);
-    const decision = req.body?.decision === 'Rejected' ? 'Rejected' : 'Approved';
-    const spks = await scmRepo.getSpks();
-    const target = spks.find((s) => s.noSpk === noSpk);
-    if (!target) {
-      res.status(404).json({ error: 'SPK tidak ditemukan.' });
-      return;
-    }
-
-    const updated: SpkRecord = {
-      ...target,
-      approvalCso: decision,
-      statusSpk: decision === 'Approved' ? 'Aktif' : 'Dibatalkan',
-    };
-    await scmRepo.saveSpk(updated, true);
-    res.json({ spk: updated });
+    await handleSpkApprove(req, res, decodeURIComponent(req.params.noSpk));
   })
 );
 
@@ -386,19 +503,74 @@ apiRouter.post(
       return;
     }
 
-    const [spks, masterItems] = await Promise.all([scmRepo.getSpks(), scmRepo.getMasterItems()]);
+    const [spks, masterItems, existingProcurements] = await Promise.all([
+      scmRepo.getSpks(),
+      scmRepo.getMasterItems(),
+      scmRepo.getProcurements(),
+    ]);
     const spk = spks.find((s) => s.noSpk === b.noSpk);
     if (!spk) {
       res.status(404).json({ error: 'No. SPK tidak ditemukan.' });
       return;
     }
 
-    const evaluation = evaluateProcurementSpk(spk);
-    if (evaluation.mode === 'turnkey_exempt' && !b.forceOverride) {
+    if (spk.approvalCso !== 'Approved') {
       res.status(400).json({
-        error: 'SPK metode Turnkey berstatus Bebas Pengadaan (Turnkey) dan tidak memerlukan PO material.',
+        error: `SPK ${spk.noSpk} berstatus Approval '${spk.approvalCso}'. Pengajuan PO hanya dapat dibuat setelah SPK disetujui (Approved).`,
       });
       return;
+    }
+
+    const evaluation = evaluateProcurementSpk(spk);
+    let overrideNote = '';
+    if (evaluation.mode === 'turnkey_exempt') {
+      if (!b.forceOverride) {
+        res.status(400).json({
+          error: 'SPK metode Turnkey berstatus Bebas Pengadaan (Turnkey) dan tidak memerlukan PO material.',
+        });
+        return;
+      }
+      if (!isAdminRole(req.authUser!)) {
+        res.status(403).json({
+          error: 'Hanya Super Admin / Admin yang dapat melakukan override pengadaan untuk SPK Turnkey.',
+        });
+        return;
+      }
+      const reason = String(b.overrideReason ?? b.catatan ?? '').trim();
+      if (reason.length < 10) {
+        res.status(400).json({
+          error: 'Override SPK Turnkey wajib menyertakan alasan tertulis minimal 10 karakter.',
+        });
+        return;
+      }
+      overrideNote = `[OVERRIDE TURNKEY: ${reason}] `;
+    }
+
+    const noPo = String(b.noPo || `PO-CLX-${Date.now().toString().slice(-6)}`).trim();
+    const vendorName = String(b.vendor).trim();
+    const termin = String(b.termin ?? '').trim();
+
+    const samePoLines = existingProcurements.filter((p) => p.noPo === noPo);
+    if (samePoLines.length > 0) {
+      const head = samePoLines[0];
+      if (head.noSpk !== spk.noSpk) {
+        res.status(400).json({
+          error: `No. PO ${noPo} sudah terikat ke SPK ${head.noSpk}. Tidak dapat digabung dengan SPK berbeda.`,
+        });
+        return;
+      }
+      if (head.vendor.trim().toLowerCase() !== vendorName.toLowerCase()) {
+        res.status(400).json({
+          error: `No. PO ${noPo} sudah terdaftar untuk vendor '${head.vendor}'. Gunakan No. PO baru untuk vendor berbeda.`,
+        });
+        return;
+      }
+      if (head.termin && termin && head.termin.trim().toLowerCase() !== termin.toLowerCase()) {
+        res.status(400).json({
+          error: `No. PO ${noPo} sudah memiliki termin '${head.termin}'. Termin harus konsisten pada PO yang sama.`,
+        });
+        return;
+      }
     }
 
     const item = masterItems.find((m) => m.materialCode === b.kodeMaterial);
@@ -408,13 +580,13 @@ apiRouter.post(
 
     const record: ProcurementRecord = {
       id: `PRC-${Date.now().toString().slice(-6)}`,
-      noPo: String(b.noPo || `PO-CLX-${Date.now().toString().slice(-6)}`).trim(),
+      noPo,
       tglPo: String(b.tglPo || new Date().toISOString().slice(0, 10)),
       noSpk: spk.noSpk,
       siteId: spk.siteId,
       namaLokasi: spk.namaLokasi,
       metodeSpk: spk.metodeSpk,
-      vendor: String(b.vendor).trim(),
+      vendor: vendorName,
       kategoriKebutuhan: b.kategoriKebutuhan === 'GA' ? 'GA' : 'Material Project',
       kodeMaterial: item ? item.materialCode : String(b.kodeMaterial),
       namaMaterial: item ? item.materialName : String(b.namaMaterial ?? ''),
@@ -423,13 +595,20 @@ apiRouter.post(
       qty,
       hargaSatuan,
       totalHarga,
-      termin: String(b.termin ?? '').trim(),
+      termin,
       approvalCfo: 'Pending',
       statusPengadaan: 'Diajukan',
-      catatan: String(b.catatan ?? '').trim(),
+      catatan: `${overrideNote}${String(b.catatan ?? '').trim()}`.trim(),
     };
 
     const saved = await scmRepo.addProcurement(record);
+    void scmRepo.appendAuditLog(
+      req.authUser!.email,
+      req.authUser!.role,
+      overrideNote ? 'PO_CREATE_OVERRIDE' : 'PO_CREATE',
+      saved.noPo,
+      `SPK=${saved.noSpk}, Item=${saved.kodeMaterial}, Qty=${saved.qty}, Vendor=${saved.vendor}`
+    );
     res.json({ procurement: saved });
   })
 );
@@ -449,38 +628,77 @@ apiRouter.get(
   }
 );
 
+async function handleDbPoUpdate(req: Request, res: Response, noPoRaw: string): Promise<void> {
+  const noPo = noPoRaw.trim();
+  if (!noPo) {
+    res.status(400).json({ error: 'No. PO wajib disertakan.' });
+    return;
+  }
+  const b = req.body ?? {};
+  const patch: Record<string, string> = {};
+
+  if (b.approvalCfo) {
+    if (!canApproveCFO(req.authUser!)) {
+      res.status(403).json({
+        error: 'Hanya user dengan Hak Akses/Approval CFO yang dapat menyetujui PO.',
+      });
+      return;
+    }
+    patch.approvalCfo = b.approvalCfo === 'Rejected' ? 'Rejected' : 'Approved';
+  }
+
+  if (b.statusPo || b.linkPdfPo !== undefined || b.catatan !== undefined) {
+    if (!canEditProcurement(req.authUser!) && !canApproveCFO(req.authUser!)) {
+      res.status(403).json({ error: 'Anda tidak memiliki izin mengubah metadata PO.' });
+      return;
+    }
+    if (b.statusPo) patch.statusPo = String(b.statusPo);
+    if (b.linkPdfPo !== undefined) patch.linkPdfPo = String(b.linkPdfPo).trim();
+    if (b.catatan !== undefined) patch.catatan = String(b.catatan).trim();
+  }
+
+  const currentList = await scmRepo.getDbPos();
+  if (!currentList.some((p) => p.noPo === noPo)) {
+    res.status(404).json({ error: `No. PO '${noPo}' tidak ditemukan di DB PO.` });
+    return;
+  }
+
+  await scmRepo.updateDbPoMeta(noPo, patch);
+  void scmRepo.appendAuditLog(
+    req.authUser!.email,
+    req.authUser!.role,
+    patch.approvalCfo ? `PO_${patch.approvalCfo.toUpperCase()}` : 'PO_META_UPDATE',
+    noPo,
+    JSON.stringify(patch)
+  );
+  const dbPos = await scmRepo.getDbPos();
+  res.json({ dbPos });
+}
+
+apiRouter.put(
+  '/db-po/update',
+  requireAuth,
+  requireModule('db-po'),
+  safeAsync(async (req: Request, res: Response) => {
+    await handleDbPoUpdate(req, res, String(req.body?.noPo ?? ''));
+  })
+);
+
+apiRouter.post(
+  '/db-po/update',
+  requireAuth,
+  requireModule('db-po'),
+  safeAsync(async (req: Request, res: Response) => {
+    await handleDbPoUpdate(req, res, String(req.body?.noPo ?? ''));
+  })
+);
+
 apiRouter.put(
   '/db-po/:noPo',
   requireAuth,
   requireModule('db-po'),
   safeAsync(async (req: Request, res: Response) => {
-    const noPo = decodeURIComponent(req.params.noPo);
-    const b = req.body ?? {};
-    const patch: Record<string, string> = {};
-
-    if (b.approvalCfo) {
-      if (!canApproveCFO(req.authUser!)) {
-        res.status(403).json({
-          error: 'Hanya user dengan Hak Akses/Approval CFO yang dapat menyetujui PO.',
-        });
-        return;
-      }
-      patch.approvalCfo = b.approvalCfo === 'Rejected' ? 'Rejected' : 'Approved';
-    }
-
-    if (b.statusPo || b.linkPdfPo !== undefined || b.catatan !== undefined) {
-      if (!canEditProcurement(req.authUser!) && !canApproveCFO(req.authUser!)) {
-        res.status(403).json({ error: 'Anda tidak memiliki izin mengubah metadata PO.' });
-        return;
-      }
-      if (b.statusPo) patch.statusPo = String(b.statusPo);
-      if (b.linkPdfPo !== undefined) patch.linkPdfPo = String(b.linkPdfPo).trim();
-      if (b.catatan !== undefined) patch.catatan = String(b.catatan).trim();
-    }
-
-    await scmRepo.updateDbPoMeta(noPo, patch);
-    const dbPos = await scmRepo.getDbPos();
-    res.json({ dbPos });
+    await handleDbPoUpdate(req, res, decodeURIComponent(req.params.noPo));
   })
 );
 
@@ -571,7 +789,7 @@ apiRouter.post(
       return;
     }
 
-    const spks = await scmRepo.getSpks();
+    const [spks, dbPos] = await Promise.all([scmRepo.getSpks(), scmRepo.getDbPos()]);
     const spk = spks.find((s) => s.noSpk === b.noSpk);
     if (!spk) {
       res.status(404).json({ error: 'SPK tidak ditemukan.' });
@@ -580,6 +798,29 @@ apiRouter.post(
 
     const evalResult = evaluateLogisticsSpk(spk);
     const isTurnkey = spk.tipeSpk === 'Cons' && spk.metodeSpk === 'Turnkey';
+
+    if (!isTurnkey && spk.tipeSpk === 'Cons') {
+      if (spk.approvalCso !== 'Approved') {
+        res.status(400).json({
+          error: `SPK ${spk.noSpk} masih berstatus '${spk.approvalCso}'. Pengiriman hanya dapat dicatat setelah SPK disetujui.`,
+        });
+        return;
+      }
+      const requestedPo = String(b.noPo ?? '').trim();
+      if (requestedPo && requestedPo !== '-') {
+        const poMeta = dbPos.find((p) => p.noPo === requestedPo);
+        if (!poMeta) {
+          res.status(404).json({ error: `No. PO '${requestedPo}' tidak ditemukan di DB PO.` });
+          return;
+        }
+        if (poMeta.approvalCfo !== 'Approved') {
+          res.status(400).json({
+            error: `PO ${requestedPo} berstatus CFO '${poMeta.approvalCfo}'. Pengiriman logistik hanya dapat diproses setelah PO disetujui CFO.`,
+          });
+          return;
+        }
+      }
+    }
 
     const record: LogisticRecord = {
       id: String(b.id || `LOG-${Date.now().toString().slice(-6)}`),
@@ -605,6 +846,13 @@ apiRouter.post(
     };
 
     const saved = await scmRepo.saveLogistic(record, Boolean(b.isEdit));
+    void scmRepo.appendAuditLog(
+      req.authUser!.email,
+      req.authUser!.role,
+      b.isEdit ? 'LOGISTIC_UPDATE' : 'LOGISTIC_CREATE',
+      saved.noDo,
+      `SPK=${saved.noSpk}, Status=${saved.statusPengiriman}`
+    );
     res.json({ logistic: saved });
   })
 );
@@ -640,15 +888,25 @@ apiRouter.post(
       return;
     }
 
-    const [procurements, masterItems] = await Promise.all([
+    const [procurements, masterItems, dbPos] = await Promise.all([
       scmRepo.getProcurements(),
       scmRepo.getMasterItems(),
+      scmRepo.getDbPos(),
     ]);
     const poLine = procurements.find(
       (p) => p.noPo === b.noPo && p.kodeMaterial === b.kodeMaterial
     );
     if (!poLine) {
       res.status(404).json({ error: 'Detail item untuk No. PO tersebut tidak ditemukan.' });
+      return;
+    }
+
+    const dbPo = dbPos.find((d) => d.noPo === poLine.noPo);
+    const effectiveCfoApproval = dbPo?.approvalCfo ?? poLine.approvalCfo;
+    if (effectiveCfoApproval !== 'Approved') {
+      res.status(400).json({
+        error: `PO ${poLine.noPo} berstatus CFO '${effectiveCfoApproval}'. Goods Receipt hanya dapat dicatat untuk PO yang sudah disetujui CFO.`,
+      });
       return;
     }
 
@@ -679,6 +937,13 @@ apiRouter.post(
       record,
       poLine.hargaSatuan,
       master?.spec || poLine.spec
+    );
+    void scmRepo.appendAuditLog(
+      req.authUser!.email,
+      req.authUser!.role,
+      'GR_CREATE',
+      record.noGr,
+      `PO=${record.noPo}, Material=${record.kodeMaterial}, Qty=${record.qtyDiterima}, Status=${record.statusPenerimaan}`
     );
     res.json(result);
   })
@@ -739,7 +1004,15 @@ apiRouter.post(
       statusStok: calculateStockStatus(nextStokAkhir, nextMinStok),
     };
 
-    await scmRepo.upsertStockItem(tabName, updated);
+    const actor = req.authUser?.userName || req.authUser?.email || 'System';
+    await scmRepo.recordStockAdjustment(tabName, updated, qtyKeluarAdd, actor);
+    void scmRepo.appendAuditLog(
+      req.authUser!.email,
+      req.authUser!.role,
+      'STOCK_ADJUST',
+      updated.kodeMaterial,
+      `Tab=${tabName}, Keluar+=${qtyKeluarAdd}, MinStok=${nextMinStok}, Akhir=${nextStokAkhir}`
+    );
     res.json({ stock: updated });
   })
 );
@@ -751,7 +1024,7 @@ apiRouter.get(
   requireModule('configuration'),
   async (_req: Request, res: Response) => {
     try {
-      const users = await scmRepo.getOtorisasiUsers(false);
+      const users = await scmRepo.getOtorisasiUsers(false, false);
       res.json({
         users,
         mode: 'google-sheets',
@@ -784,9 +1057,17 @@ apiRouter.post(
         email: String(b.email).trim(),
         userName: String(b.userName).trim(),
         role: String(b.role).trim(),
+        active: b.active !== false,
         permissions: sanitizePermissions(b.permissions ?? {}),
         passwordHash,
       });
+      void scmRepo.appendAuditLog(
+        req.authUser!.email,
+        req.authUser!.role,
+        'USER_UPSERT',
+        saved.email,
+        `Role=${saved.role}, Active=${saved.active !== false}`
+      );
       res.json({ user: saved });
     } catch (err) {
       next(err);
@@ -799,12 +1080,15 @@ apiRouter.use((_req: Request, res: Response) => {
 });
 
 apiRouter.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
-  console.error('Unhandled API error:', err);
+  const refId = crypto.randomUUID().slice(0, 8);
+  console.error(`Unhandled API error [Ref:${refId}]:`, err);
   if (res.headersSent) return;
   const raw = err instanceof Error ? err.message : String(err ?? '');
   const isSheetOrAuthErr =
     /google|sheet|gaxios|pem|private key|403|404|unable to parse range|invalid_grant/i.test(raw);
   res.status(500).json({
-    error: isSheetOrAuthErr ? classifyGoogleSheetsError(err) : raw || 'Terjadi kesalahan internal server.',
+    error: isSheetOrAuthErr
+      ? classifyGoogleSheetsError(err)
+      : `Terjadi kesalahan internal server (Ref: ${refId}).`,
   });
 });

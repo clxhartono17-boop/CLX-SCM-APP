@@ -27,21 +27,31 @@ import type {
   VendorRecord,
 } from './types';
 
-function getGoogleSheetsCredentials() {
+function resolveRawCredentials() {
   const stripQuotes = (s: string | undefined) =>
     (s ?? '').trim().replace(/^["']|["']$/g, '').trim();
 
-  let sheetId = stripQuotes(process.env.GOOGLE_SHEET_ID);
+  let sheetId = stripQuotes(
+    process.env.GOOGLE_SHEET_ID ||
+      process.env.GOOGLE_SHEETS_ID ||
+      process.env.GOOGLE_SPREADSHEET_ID
+  );
   // Support users pasting a full Google Sheets URL instead of just the ID
   const urlMatch = sheetId.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
   if (urlMatch) {
     sheetId = urlMatch[1];
   }
 
-  let clientEmail = stripQuotes(process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL);
-  let rawPrivateKey = stripQuotes(process.env.GOOGLE_PRIVATE_KEY);
+  let clientEmail = stripQuotes(
+    process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL || process.env.GOOGLE_CLIENT_EMAIL
+  );
+  let rawPrivateKey = stripQuotes(
+    process.env.GOOGLE_PRIVATE_KEY ||
+      process.env.GOOGLE_SERVICE_ACCOUNT_KEY ||
+      process.env.GOOGLE_SERVICE_ACCOUNT_JSON
+  );
 
-  // Support users pasting the full Service Account JSON into GOOGLE_PRIVATE_KEY
+  // Support users pasting the full Service Account JSON into GOOGLE_PRIVATE_KEY or GOOGLE_SERVICE_ACCOUNT_JSON
   if (rawPrivateKey.startsWith('{')) {
     try {
       const parsed = JSON.parse(rawPrivateKey) as {
@@ -54,6 +64,27 @@ function getGoogleSheetsCredentials() {
       // Keep raw value to report PEM format error cleanly
     }
   }
+
+  return { sheetId, clientEmail, rawPrivateKey };
+}
+
+export function getMissingGoogleSheetsEnvVars(): string[] {
+  const { sheetId, clientEmail, rawPrivateKey } = resolveRawCredentials();
+  const missing: string[] = [];
+  if (!sheetId) missing.push('GOOGLE_SHEET_ID');
+  if (!clientEmail) missing.push('GOOGLE_SERVICE_ACCOUNT_EMAIL');
+  if (!rawPrivateKey) missing.push('GOOGLE_PRIVATE_KEY');
+  return missing;
+}
+
+export function formatMissingGoogleSheetsEnvMessage(): string {
+  const missing = getMissingGoogleSheetsEnvVars();
+  const list = missing.length > 0 ? missing.join(', ') : 'GOOGLE_SHEET_ID, GOOGLE_SERVICE_ACCOUNT_EMAIL, GOOGLE_PRIVATE_KEY';
+  return `Google Sheets belum dikonfigurasi. Variabel berikut belum terbaca di server: ${list}. Tambahkan di Environment Variables (jika menggunakan Vercel: Project Settings -> Environment Variables, lalu klik Redeploy).`;
+}
+
+function getGoogleSheetsCredentials() {
+  const { sheetId, clientEmail, rawPrivateKey } = resolveRawCredentials();
 
   if (!sheetId || !clientEmail || !rawPrivateKey) {
     return null;
@@ -71,6 +102,9 @@ export function classifyGoogleSheetsError(err: unknown): string {
   const msg = err instanceof Error ? err.message : String(err ?? '');
   const lower = msg.toLowerCase();
 
+  if (lower.includes('google sheets belum dikonfigurasi')) {
+    return msg;
+  }
   if (
     lower.includes('api has not been used') ||
     lower.includes('accessnotconfigured') ||
@@ -109,9 +143,7 @@ let cachedSheetsClient: { client: sheets_v4.Sheets; sheetId: string } | null = n
 function requireSheetsClient(): { client: sheets_v4.Sheets; sheetId: string } {
   const creds = getGoogleSheetsCredentials();
   if (!creds) {
-    throw new Error(
-      'Google Sheets belum dikonfigurasi. Pastikan GOOGLE_SHEET_ID, GOOGLE_SERVICE_ACCOUNT_EMAIL, dan GOOGLE_PRIVATE_KEY sudah diatur.'
-    );
+    throw new Error(formatMissingGoogleSheetsEnvMessage());
   }
   if (cachedSheetsClient && cachedSheetsClient.sheetId === creds.sheetId) {
     return cachedSheetsClient;
@@ -166,14 +198,132 @@ function colVal(row: string[], map: Map<string, number>, ...candidates: string[]
   return '';
 }
 
-async function readSheetValues(range: string): Promise<string[][]> {
+export function sanitizeSheetCellValue(value: string | number): string | number {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : 0;
+  }
+  const str = String(value ?? '');
+  if (!str || str.startsWith("'")) return str;
+  const trimmed = str.trimStart();
+  if (/^[=+\-@\t\r]/.test(str) || /^[=+\-@\t\r]/.test(trimmed)) {
+    return `'${str}`;
+  }
+  return str;
+}
+
+function colIndexToLetter(index0Based: number): string {
+  let n = index0Based + 1;
+  let result = '';
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    result = String.fromCharCode(65 + rem) + result;
+    n = Math.floor((n - 1) / 26);
+  }
+  return result || 'A';
+}
+
+interface CacheEntry {
+  expiresAt: number;
+  rows: string[][];
+}
+
+const SHEET_READ_CACHE = new Map<string, CacheEntry>();
+const DEFAULT_CACHE_TTL_MS = 15_000;
+const QUERY_CACHE_TTL_MS = 60_000;
+
+function getCacheTtlForRange(range: string): number {
+  const lower = range.toLowerCase();
+  if (lower.startsWith('query!') || lower.startsWith("'master")) {
+    return QUERY_CACHE_TTL_MS;
+  }
+  return DEFAULT_CACHE_TTL_MS;
+}
+
+export function invalidateSheetCache(tabHint?: string): void {
+  if (!tabHint) {
+    SHEET_READ_CACHE.clear();
+    return;
+  }
+  const normHint = tabHint.replace(/^'|'$/g, '').toLowerCase();
+  for (const key of SHEET_READ_CACHE.keys()) {
+    if (key.toLowerCase().includes(normHint)) {
+      SHEET_READ_CACHE.delete(key);
+    }
+  }
+}
+
+async function readSheetValues(range: string, useCache = true): Promise<string[][]> {
+  const cacheKey = `v:${range}`;
+  if (useCache) {
+    const hit = SHEET_READ_CACHE.get(cacheKey);
+    if (hit && hit.expiresAt > Date.now()) {
+      return hit.rows;
+    }
+  }
+
   const ctx = requireSheetsClient();
   const res = await ctx.client.spreadsheets.values.get({
     spreadsheetId: ctx.sheetId,
     range,
     valueRenderOption: 'UNFORMATTED_VALUE',
   });
-  return (res.data.values ?? []).map((row) => row.map((cell) => String(cell ?? '')));
+  const rows = (res.data.values ?? []).map((row) => row.map((cell) => String(cell ?? '')));
+  SHEET_READ_CACHE.set(cacheKey, {
+    expiresAt: Date.now() + getCacheTtlForRange(range),
+    rows,
+  });
+  return rows;
+}
+
+async function readSheetValuesBatch(
+  ranges: string[],
+  useCache = true
+): Promise<Map<string, string[][]>> {
+  const result = new Map<string, string[][]>();
+  const missing: string[] = [];
+
+  for (const r of ranges) {
+    const hit = useCache ? SHEET_READ_CACHE.get(`v:${r}`) : undefined;
+    if (hit && hit.expiresAt > Date.now()) {
+      result.set(r, hit.rows);
+    } else {
+      missing.push(r);
+    }
+  }
+
+  if (missing.length === 0) return result;
+
+  try {
+    const ctx = requireSheetsClient();
+    const res = await ctx.client.spreadsheets.values.batchGet({
+      spreadsheetId: ctx.sheetId,
+      ranges: missing,
+      valueRenderOption: 'UNFORMATTED_VALUE',
+    });
+    const valueRanges = res.data.valueRanges ?? [];
+    missing.forEach((range, idx) => {
+      const vr = valueRanges[idx];
+      const rows = (vr?.values ?? []).map((row) => row.map((cell) => String(cell ?? '')));
+      SHEET_READ_CACHE.set(`v:${range}`, {
+        expiresAt: Date.now() + getCacheTtlForRange(range),
+        rows,
+      });
+      result.set(range, rows);
+    });
+    return result;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message.toLowerCase() : String(err ?? '').toLowerCase();
+    if (msg.includes('unable to parse range')) {
+      const entries = await Promise.all(
+        missing.map(async (r) => [r, await readSheetValuesOptional(r, useCache)] as const)
+      );
+      for (const [r, rows] of entries) {
+        result.set(r, rows);
+      }
+      return result;
+    }
+    throw err;
+  }
 }
 
 async function readSheetFormulas(range: string): Promise<string[][]> {
@@ -188,34 +338,92 @@ async function readSheetFormulas(range: string): Promise<string[][]> {
 
 async function appendSheetRow(tabRange: string, values: Array<string | number>): Promise<void> {
   const ctx = requireSheetsClient();
+  const safeValues = values.map((v) => sanitizeSheetCellValue(v));
   await ctx.client.spreadsheets.values.append({
     spreadsheetId: ctx.sheetId,
     range: tabRange,
     valueInputOption: 'USER_ENTERED',
     insertDataOption: 'INSERT_ROWS',
-    requestBody: { values: [values] },
+    requestBody: { values: [safeValues] },
   });
+  const tabName = tabRange.split('!')[0] ?? tabRange;
+  invalidateSheetCache(tabName);
+}
+
+async function appendSheetRowOptional(
+  tabRange: string,
+  values: Array<string | number>
+): Promise<boolean> {
+  try {
+    await appendSheetRow(tabRange, values);
+    return true;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message.toLowerCase() : String(err ?? '').toLowerCase();
+    if (msg.includes('unable to parse range')) {
+      return false;
+    }
+    throw err;
+  }
+}
+
+interface RowKeyCheck {
+  colIndex: number;
+  expectedValue: string;
+  keyHeaders?: string[];
 }
 
 /**
  * Updates a specific 1-indexed row in Google Sheets while preserving any existing formula cells (=...)
+ * and sanitizing non-formula cell values against formula injection.
+ * If keyCheck is provided and the target row key shifted due to concurrent edits, re-locates the row.
  */
 async function updateSheetRowSafe(
   tabName: string,
   rowNumber1Based: number,
   endColLetter: string,
-  values: Array<string | number | null>
+  values: Array<string | number | null>,
+  keyCheck?: RowKeyCheck
 ): Promise<void> {
   const ctx = requireSheetsClient();
-  const range = `'${tabName}'!A${rowNumber1Based}:${endColLetter}${rowNumber1Based}`;
-  const existingFormulas = (await readSheetFormulas(range))[0] ?? [];
+  let targetRow = rowNumber1Based;
+  let range = `'${tabName}'!A${targetRow}:${endColLetter}${targetRow}`;
+  let existingFormulas = (await readSheetFormulas(range))[0] ?? [];
+
+  if (keyCheck) {
+    const currentKey = String(existingFormulas[keyCheck.colIndex] ?? '').trim().toLowerCase();
+    const expected = keyCheck.expectedValue.trim().toLowerCase();
+    if (currentKey !== expected) {
+      const allRows = await readSheetValues(`'${tabName}'!A1:${endColLetter}`, false);
+      const headers = allRows.length > 0 ? headerIndexMap(allRows[0]) : new Map<string, number>();
+      let relocatedRow = -1;
+      for (let i = 1; i < allRows.length; i++) {
+        const candidate =
+          (keyCheck.keyHeaders && keyCheck.keyHeaders.length > 0
+            ? colVal(allRows[i], headers, ...keyCheck.keyHeaders)
+            : '') || String(allRows[i][keyCheck.colIndex] ?? '').trim();
+        if (candidate.toLowerCase() === expected) {
+          relocatedRow = i + 1;
+          break;
+        }
+      }
+      if (relocatedRow <= 1) {
+        throw new Error(`Baris data '${keyCheck.expectedValue}' di tab '${tabName}' berubah atau telah dihapus.`);
+      }
+      targetRow = relocatedRow;
+      range = `'${tabName}'!A${targetRow}:${endColLetter}${targetRow}`;
+      existingFormulas = (await readSheetFormulas(range))[0] ?? [];
+    }
+  }
 
   const merged = values.map((val, idx) => {
     const currentFormula = existingFormulas[idx];
     if (typeof currentFormula === 'string' && currentFormula.trim().startsWith('=')) {
       return currentFormula;
     }
-    return val === null ? (existingFormulas[idx] ?? '') : val;
+    if (val === null) {
+      return existingFormulas[idx] ?? '';
+    }
+    return sanitizeSheetCellValue(val);
   });
 
   await ctx.client.spreadsheets.values.update({
@@ -224,11 +432,12 @@ async function updateSheetRowSafe(
     valueInputOption: 'USER_ENTERED',
     requestBody: { values: [merged] },
   });
+  invalidateSheetCache(tabName);
 }
 
-async function readSheetValuesOptional(range: string): Promise<string[][]> {
+async function readSheetValuesOptional(range: string, useCache = true): Promise<string[][]> {
   try {
-    return await readSheetValues(range);
+    return await readSheetValues(range, useCache);
   } catch (err) {
     const msg = err instanceof Error ? err.message.toLowerCase() : String(err ?? '').toLowerCase();
     if (msg.includes('unable to parse range')) {
@@ -337,6 +546,8 @@ export function parseOtorisasiRows(
       const rawApprovalCoo = getCell(r, -1, 'Hak Akses - Approval COO', 'Hak Akses/Approval COO', 'Approval COO');
       const rawApprovalCfo = getCell(r, -1, 'Hak Akses - Approval CFO', 'Hak Akses/Approval CFO', 'Approval CFO');
       const rawConfig = getCell(r, -1, 'Hak Akses - Configuration', 'Hak Akses/Configuration', 'Configuration');
+      const rawActive = getCell(r, -1, 'Aktif', 'Status', 'Status Akun', 'Active');
+      const active = rawActive === '' ? true : parseSheetFlag(rawActive);
 
       const rawFlagsEmpty = [rawScm, rawGa, rawProcurement, rawVm, rawLogistic].every((f) => f === '');
       const parsedPerms = {
@@ -355,6 +566,7 @@ export function parseOtorisasiRows(
         email: getCell(r, 1, 'Email', 'E-mail'),
         userName: getCell(r, 2, 'User Name', 'Username', 'Nama'),
         role,
+        active,
         password: includePasswords ? getCell(r, 4, 'Password', 'Pass') : undefined,
         permissions: applyRoleBaselinePermissions(role, parsedPerms, rawFlagsEmpty),
       };
@@ -366,24 +578,55 @@ export const scmRepo = {
     return isGoogleSheetsConfigured();
   },
 
-  async getOtorisasiUsers(includePasswords = false): Promise<OtorisasiRecord[]> {
-    const rows = await readSheetValues('Otorisasi!A1:Z50');
+  async getOtorisasiUsers(includePasswords = false, useCache = true): Promise<OtorisasiRecord[]> {
+    const rows = await readSheetValues('Otorisasi!A1:Z50', useCache);
     return parseOtorisasiRows(rows, includePasswords);
   },
 
+  async migrateUserPasswordHash(email: string, passwordHash: string): Promise<void> {
+    const rows = await readSheetValues('Otorisasi!A1:Z50', false);
+    const headers = rows.length > 0 ? headerIndexMap(rows[0]) : new Map<string, number>();
+    for (let i = 1; i < rows.length; i++) {
+      const emailCell = colVal(rows[i], headers, 'Email', 'E-mail') || String(rows[i][1] ?? '').trim();
+      if (emailCell.toLowerCase() === email.toLowerCase()) {
+        const existingRow = rows[i];
+        const updatedRow: Array<string | number | null> = [
+          existingRow[0] ?? null,
+          existingRow[1] ?? email,
+          existingRow[2] ?? null,
+          existingRow[3] ?? null,
+          passwordHash,
+          existingRow[5] ?? null,
+          existingRow[6] ?? null,
+          existingRow[7] ?? null,
+          existingRow[8] ?? null,
+          existingRow[9] ?? null,
+        ];
+        await updateSheetRowSafe('Otorisasi', i + 1, 'J', updatedRow, {
+          colIndex: 1,
+          expectedValue: emailCell,
+          keyHeaders: ['Email', 'E-mail'],
+        });
+        return;
+      }
+    }
+  },
+
   async upsertOtorisasiUser(input: OtorisasiRecord & { passwordHash?: string }): Promise<AuthUser> {
-    const rows = await readSheetValues('Otorisasi!A1:Z50');
-    const headers = rows.length > 0 ? headerIndexMap(rows[0]) : new Map();
+    const rows = await readSheetValues('Otorisasi!A1:Z50', false);
+    const headers = rows.length > 0 ? headerIndexMap(rows[0]) : new Map<string, number>();
     let matchRowIndex = -1;
+    let existingRow: string[] = [];
     for (let i = 1; i < rows.length; i++) {
       const emailCell = colVal(rows[i], headers, 'Email', 'E-mail') || String(rows[i][1] ?? '').trim();
       if (emailCell.toLowerCase() === input.email.toLowerCase()) {
         matchRowIndex = i + 1;
+        existingRow = rows[i];
         break;
       }
     }
 
-    const rowArray = [
+    const rowArray: Array<string | number | null> = [
       input.no || rows.length,
       input.email,
       input.userName,
@@ -396,10 +639,37 @@ export const scmRepo = {
       formatSheetFlag(input.permissions.logistic),
     ];
 
+    // Write optional extended columns (Approval COO, Approval CFO, Configuration, Aktif) if present in sheet header
+    const maxCol = Math.max(rows[0]?.length ?? 10, rows[1]?.length ?? 10, 10);
+    for (let c = 10; c < maxCol; c++) {
+      rowArray.push(existingRow[c] ?? null);
+    }
+    const findHeaderIdx = (...candidates: string[]) => {
+      for (const c of candidates) {
+        const idx = headers.get(c.toLowerCase());
+        if (idx !== undefined) return idx;
+      }
+      return -1;
+    };
+    const cooIdx = findHeaderIdx('Hak Akses - Approval COO', 'Hak Akses/Approval COO', 'Approval COO');
+    if (cooIdx >= 10) rowArray[cooIdx] = formatSheetFlag(Boolean(input.permissions.approvalCOO));
+    const cfoIdx = findHeaderIdx('Hak Akses - Approval CFO', 'Hak Akses/Approval CFO', 'Approval CFO');
+    if (cfoIdx >= 10) rowArray[cfoIdx] = formatSheetFlag(Boolean(input.permissions.approvalCFO));
+    const cfgIdx = findHeaderIdx('Hak Akses - Configuration', 'Hak Akses/Configuration', 'Configuration');
+    if (cfgIdx >= 10) rowArray[cfgIdx] = formatSheetFlag(Boolean(input.permissions.configuration));
+    const activeIdx = findHeaderIdx('Aktif', 'Status', 'Status Akun', 'Active');
+    if (activeIdx >= 10) rowArray[activeIdx] = formatSheetFlag(input.active !== false);
+
+    const endCol = colIndexToLetter(rowArray.length - 1);
+
     if (matchRowIndex > 1) {
-      await updateSheetRowSafe('Otorisasi', matchRowIndex, 'J', rowArray);
+      await updateSheetRowSafe('Otorisasi', matchRowIndex, endCol, rowArray, {
+        colIndex: 1,
+        expectedValue: input.email,
+        keyHeaders: ['Email', 'E-mail'],
+      });
     } else {
-      await appendSheetRow('Otorisasi!A1:J50', rowArray.map((v) => v ?? ''));
+      await appendSheetRow(`Otorisasi!A1:${endCol}50`, rowArray.map((v) => v ?? ''));
     }
 
     return {
@@ -407,15 +677,15 @@ export const scmRepo = {
       email: input.email,
       userName: input.userName,
       role: input.role,
+      active: input.active !== false,
       permissions: input.permissions,
     };
   },
 
   async getQuerySites(): Promise<QuerySite[]> {
-    const [mainRows, axRows] = await Promise.all([
-      readSheetValuesOptional('Query!A1:AR3676'),
-      readSheetValuesOptional('Query!AX1:AX3676'),
-    ]);
+    const batch = await readSheetValuesBatch(['Query!A1:AR3676', 'Query!AX1:AX3676']);
+    const mainRows = batch.get('Query!A1:AR3676') ?? [];
+    const axRows = batch.get('Query!AX1:AX3676') ?? [];
     if (mainRows.length < 2) return [];
     const headers = headerIndexMap(mainRows[0]);
     const sites: QuerySite[] = [];
@@ -440,6 +710,26 @@ export const scmRepo = {
       });
     }
     return sites;
+  },
+
+  async searchQuerySites(query: string, limit = 50): Promise<{ sites: QuerySite[]; total: number }> {
+    const allSites = await this.getQuerySites();
+    const q = query.trim().toLowerCase();
+    const matched = !q
+      ? allSites
+      : allSites.filter(
+          (s) =>
+            s.siteId.toLowerCase().includes(q) ||
+            s.locationName.toLowerCase().includes(q) ||
+            s.city.toLowerCase().includes(q) ||
+            s.province.toLowerCase().includes(q) ||
+            s.epcName.toLowerCase().includes(q)
+        );
+    const safeLimit = Math.max(1, Math.min(500, limit));
+    return {
+      sites: matched.slice(0, safeLimit),
+      total: matched.length,
+    };
   },
 
   async getMasterSow(): Promise<MasterSowItem[]> {
@@ -542,7 +832,7 @@ export const scmRepo = {
   },
 
   async saveVendor(vendor: VendorRecord, isEdit: boolean): Promise<VendorRecord> {
-    const rows = await readSheetValuesOptional("'Vendor Management'!A1:L");
+    const rows = await readSheetValuesOptional("'Vendor Management'!A1:L", false);
     const headers = rows.length > 0 ? headerIndexMap(rows[0]) : new Map();
     const rowPayload: Array<string | number | null> = [
       vendor.idVendor,
@@ -568,7 +858,11 @@ export const scmRepo = {
         }
       }
       if (rowNum > 1) {
-        await updateSheetRowSafe('Vendor Management', rowNum, 'L', rowPayload);
+        await updateSheetRowSafe('Vendor Management', rowNum, 'L', rowPayload, {
+          colIndex: 0,
+          expectedValue: vendor.idVendor,
+          keyHeaders: ['ID Vendor'],
+        });
         return vendor;
       }
     }
@@ -607,6 +901,7 @@ export const scmRepo = {
         kontakClx: colVal(r, headers, 'Kontak CLX'),
         picSite: colVal(r, headers, 'PIC Site'),
         linkMaps: colVal(r, headers, 'Link Maps'),
+        idVendor: colVal(r, headers, 'ID Vendor'),
       }));
   },
 
@@ -637,11 +932,15 @@ export const scmRepo = {
     ];
 
     if (isEdit) {
-      const rows = await readSheetValuesOptional("'SPK Management'!A1:V");
+      const rows = await readSheetValuesOptional("'SPK Management'!A1:V", false);
       const headers = rows.length > 0 ? headerIndexMap(rows[0]) : new Map();
       for (let i = 1; i < rows.length; i++) {
         if (colVal(rows[i], headers, 'No. SPK') === spk.noSpk) {
-          await updateSheetRowSafe('SPK Management', i + 1, 'V', rowPayload);
+          await updateSheetRowSafe('SPK Management', i + 1, 'V', rowPayload, {
+            colIndex: 0,
+            expectedValue: spk.noSpk,
+            keyHeaders: ['No. SPK'],
+          });
           return spk;
         }
       }
@@ -719,8 +1018,11 @@ export const scmRepo = {
   },
 
   async getDbPos(): Promise<DbPoRecord[]> {
-    const procurements = await this.getProcurements();
-    const rows = await readSheetValuesOptional("'DB PO'!A1:P");
+    const [procurements, goodsReceipts, rows] = await Promise.all([
+      this.getProcurements(),
+      this.getGoodsReceipts(),
+      readSheetValuesOptional("'DB PO'!A1:P"),
+    ]);
     const metaMap = new Map<string, Partial<DbPoRecord>>();
     if (rows.length >= 2) {
       const headers = headerIndexMap(rows[0]);
@@ -735,7 +1037,7 @@ export const scmRepo = {
         });
       }
     }
-    return aggregateDbPoRecords(procurements, metaMap);
+    return aggregateDbPoRecords(procurements, metaMap, goodsReceipts);
   },
 
   async updateDbPoMeta(
@@ -746,7 +1048,7 @@ export const scmRepo = {
     const current = dbPos.find((d) => d.noPo === noPo);
     if (!current) return;
 
-    const rows = await readSheetValuesOptional("'DB PO'!A1:P");
+    const rows = await readSheetValuesOptional("'DB PO'!A1:P", false);
     const headers = rows.length > 0 ? headerIndexMap(rows[0]) : new Map();
     const rowPayload: Array<string | number | null> = [
       current.noPo,
@@ -769,7 +1071,11 @@ export const scmRepo = {
 
     for (let i = 1; i < rows.length; i++) {
       if (colVal(rows[i], headers, 'No. PO') === noPo) {
-        await updateSheetRowSafe('DB PO', i + 1, 'P', rowPayload);
+        await updateSheetRowSafe('DB PO', i + 1, 'P', rowPayload, {
+          colIndex: 0,
+          expectedValue: noPo,
+          keyHeaders: ['No. PO'],
+        });
         return;
       }
     }
@@ -809,7 +1115,7 @@ export const scmRepo = {
   },
 
   async saveGaReadiness(record: GaReadinessRecord, isEdit: boolean): Promise<GaReadinessRecord> {
-    const rows = await readSheetValuesOptional("'GA & Site Readiness'!A1:L");
+    const rows = await readSheetValuesOptional("'GA & Site Readiness'!A1:L", false);
     const headers = rows.length > 0 ? headerIndexMap(rows[0]) : new Map();
     const rowPayload: Array<string | number | null> = [
       record.no || rows.length,
@@ -829,7 +1135,11 @@ export const scmRepo = {
     if (isEdit) {
       for (let i = 1; i < rows.length; i++) {
         if (colVal(rows[i], headers, 'Site ID') === record.siteId) {
-          await updateSheetRowSafe('GA & Site Readiness', i + 1, 'L', rowPayload);
+          await updateSheetRowSafe('GA & Site Readiness', i + 1, 'L', rowPayload, {
+            colIndex: 1,
+            expectedValue: record.siteId,
+            keyHeaders: ['Site ID'],
+          });
           return record;
         }
       }
@@ -894,11 +1204,15 @@ export const scmRepo = {
     ];
 
     if (isEdit) {
-      const rows = await readSheetValuesOptional("'Logistic & Delivery'!A1:S");
+      const rows = await readSheetValuesOptional("'Logistic & Delivery'!A1:S", false);
       const headers = rows.length > 0 ? headerIndexMap(rows[0]) : new Map();
       for (let i = 1; i < rows.length; i++) {
         if (colVal(rows[i], headers, 'ID', 'No. DO') === record.id) {
-          await updateSheetRowSafe('Logistic & Delivery', i + 1, 'S', rowPayload);
+          await updateSheetRowSafe('Logistic & Delivery', i + 1, 'S', rowPayload, {
+            colIndex: 0,
+            expectedValue: record.id,
+            keyHeaders: ['ID', 'No. DO'],
+          });
           return record;
         }
       }
@@ -947,6 +1261,29 @@ export const scmRepo = {
     const [stockProject, stockGa] = await Promise.all([this.getStockProject(), this.getStockGa()]);
     const stockResult = applyGoodsReceiptToStock(record, unitPrice, spec, stockProject, stockGa);
 
+    // Update stock first so a Stock write failure never leaves an orphan GR without stock increment
+    if (stockResult.targetTab) {
+      const targetList =
+        stockResult.targetTab === 'Stock Management'
+          ? stockResult.updatedProject
+          : stockResult.updatedGa;
+      const updatedItem = targetList.find((s) => s.kodeMaterial === record.kodeMaterial);
+      if (updatedItem) {
+        await this.upsertStockItem(stockResult.targetTab, updatedItem);
+        await appendSheetRowOptional("'Mutasi Stok'!A1:I", [
+          record.tglGr || new Date().toISOString().slice(0, 10),
+          stockResult.targetTab,
+          record.kodeMaterial,
+          record.namaMaterial,
+          'MASUK (GR)',
+          record.qtyDiterima,
+          updatedItem.stokAkhir,
+          record.noGr,
+          record.penerimaLogistik,
+        ]);
+      }
+    }
+
     await appendSheetRow("'Goods Receipt'!A1:Q", [
       record.id,
       record.noGr,
@@ -967,17 +1304,7 @@ export const scmRepo = {
       record.catatan,
     ]);
 
-    if (stockResult.targetTab) {
-      const targetList =
-        stockResult.targetTab === 'Stock Management'
-          ? stockResult.updatedProject
-          : stockResult.updatedGa;
-      const updatedItem = targetList.find((s) => s.kodeMaterial === record.kodeMaterial);
-      if (updatedItem) {
-        await this.upsertStockItem(stockResult.targetTab, updatedItem);
-      }
-    }
-
+    invalidateSheetCache('DB PO');
     return { gr: record, stockTabUpdated: stockResult.targetTab };
   },
 
@@ -1030,7 +1357,7 @@ export const scmRepo = {
     tabName: 'Stock Management' | 'Stock GA',
     item: StockRecord
   ): Promise<StockRecord> {
-    const rows = await readSheetValuesOptional(`'${tabName}'!A1:K`);
+    const rows = await readSheetValuesOptional(`'${tabName}'!A1:K`, false);
     const headers = rows.length > 0 ? headerIndexMap(rows[0]) : new Map();
     const rowPayload: Array<string | number | null> = [
       item.kodeMaterial,
@@ -1048,12 +1375,60 @@ export const scmRepo = {
 
     for (let i = 1; i < rows.length; i++) {
       if (colVal(rows[i], headers, 'Kode Material') === item.kodeMaterial) {
-        await updateSheetRowSafe(tabName, i + 1, 'K', rowPayload);
+        await updateSheetRowSafe(tabName, i + 1, 'K', rowPayload, {
+          colIndex: 0,
+          expectedValue: item.kodeMaterial,
+          keyHeaders: ['Kode Material'],
+        });
         return item;
       }
     }
     await appendSheetRow(`'${tabName}'!A1:K`, rowPayload.map((v) => v ?? ''));
     return item;
+  },
+
+  async recordStockAdjustment(
+    tabName: 'Stock Management' | 'Stock GA',
+    updated: StockRecord,
+    qtyKeluarAdd: number,
+    actor: string
+  ): Promise<StockRecord> {
+    await this.upsertStockItem(tabName, updated);
+    if (qtyKeluarAdd > 0) {
+      await appendSheetRowOptional("'Mutasi Stok'!A1:I", [
+        new Date().toISOString().slice(0, 10),
+        tabName,
+        updated.kodeMaterial,
+        updated.namaMaterial,
+        'KELUAR (ADJ)',
+        qtyKeluarAdd,
+        updated.stokAkhir,
+        'ADJUSTMENT',
+        actor,
+      ]);
+    }
+    return updated;
+  },
+
+  async appendAuditLog(
+    actorEmail: string,
+    actorRole: string,
+    action: string,
+    targetDoc: string,
+    details: string
+  ): Promise<void> {
+    try {
+      await appendSheetRowOptional("'Audit Log'!A1:F", [
+        new Date().toISOString(),
+        actorEmail,
+        actorRole,
+        action,
+        targetDoc,
+        details,
+      ]);
+    } catch {
+      // Never block business flow if optional Audit Log write fails
+    }
   },
 
   async getDashboardSummary(): Promise<DashboardSummary> {

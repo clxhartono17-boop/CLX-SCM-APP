@@ -16,6 +16,7 @@ export interface AuthUser {
   email: string;
   userName: string;
   role: string;
+  active?: boolean;
   permissions: UserPermissions;
 }
 
@@ -108,6 +109,7 @@ export interface SpkRecord {
   kontakClx?: string;
   picSite?: string;
   linkMaps?: string;
+  idVendor?: string;
 }
 
 export type KategoriKebutuhan = 'Material Project' | 'GA';
