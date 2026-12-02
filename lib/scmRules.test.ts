@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   aggregateDbPoRecords,
   applyGoodsReceiptToStock,
+  applyStockOpnameToStock,
   calculatePoLineTotal,
   calculatePoTaxSummary,
   calculateStockStatus,
@@ -709,4 +710,100 @@ test('computeVendorDynamicMetrics matches idVendor first and computeDashboardSum
   assert.equal(summary.kpi.tingkatKetepatanPengiriman, 33);
   const terlambatChart = summary.charts.statusPengiriman.find((c) => c.label === 'Terlambat');
   assert.equal(terlambatChart?.value, 1);
+});
+
+test('applyStockOpnameToStock resets Stok Awal to physical count and zeros Masuk/Keluar for Material Project & GA', () => {
+  const existingProject: StockRecord[] = [
+    {
+      kodeMaterial: 'MAT-001',
+      namaMaterial: 'DC Charger 120kW',
+      spec: '120kW Dual Gun',
+      uom: 'Unit',
+      kategori: 'Material Project',
+      stokAwal: 5,
+      qtyMasuk: 10,
+      qtyKeluar: 3,
+      stokAkhir: 12,
+      minStok: 4,
+      hargaSatuan: 100000000,
+      nilaiStok: 1200000000,
+      statusStok: 'Aman',
+    },
+  ];
+
+  // Physical count = 9 (selisih = -3 vs stokSistem 12)
+  const resProject = applyStockOpnameToStock(
+    {
+      idOpname: 'OPN-001',
+      tglOpname: '2026-12-02',
+      kategori: 'Material Project',
+      kodeMaterial: 'MAT-001',
+      stokOpname: 9,
+      minStok: 5,
+      petugas: 'Budi SCM',
+      catatan: 'Audit gudang Q4',
+    },
+    existingProject
+  );
+
+  assert.equal(resProject.updatedItem.stokAwal, 9);
+  assert.equal(resProject.updatedItem.qtyMasuk, 0);
+  assert.equal(resProject.updatedItem.qtyKeluar, 0);
+  assert.equal(resProject.updatedItem.stokAkhir, 9);
+  assert.equal(resProject.updatedItem.nilaiStok, 900000000);
+  assert.equal(resProject.updatedItem.statusStok, 'Aman');
+  assert.equal(resProject.opnameRecord.stokSistem, 12);
+  assert.equal(resProject.opnameRecord.stokOpname, 9);
+  assert.equal(resProject.opnameRecord.selisih, -3);
+  assert.equal(resProject.opnameRecord.kategori, 'Material Project');
+
+  // GA item initialized from MasterItem when not yet in Stock GA
+  const resGa = applyStockOpnameToStock(
+    {
+      idOpname: 'OPN-002',
+      tglOpname: '2026-12-02',
+      kategori: 'GA',
+      kodeMaterial: 'GA-002',
+      stokOpname: 15,
+      petugas: 'Dewi GA',
+      catatan: 'Hitung awal APD',
+    },
+    [],
+    [
+      {
+        materialCode: 'GA-002',
+        materialName: 'Rompi Safety Proyek',
+        spec: 'Hi-Vis M/L',
+        uom: 'Pcs',
+        type: 'APD',
+        price: 85000,
+        category: 'GA',
+      },
+    ]
+  );
+
+  assert.equal(resGa.updatedList.length, 1);
+  assert.equal(resGa.updatedItem.kategori, 'GA');
+  assert.equal(resGa.updatedItem.stokAwal, 15);
+  assert.equal(resGa.updatedItem.qtyMasuk, 0);
+  assert.equal(resGa.updatedItem.qtyKeluar, 0);
+  assert.equal(resGa.updatedItem.stokAkhir, 15);
+  assert.equal(resGa.updatedItem.nilaiStok, 1275000);
+  assert.equal(resGa.opnameRecord.stokSistem, 0);
+  assert.equal(resGa.opnameRecord.selisih, 15);
+
+  assert.throws(() =>
+    applyStockOpnameToStock(
+      {
+        tglOpname: '2026-12-02',
+        kategori: 'GA',
+        kodeMaterial: 'UNKNOWN-999',
+        stokOpname: 3,
+        petugas: 'Dewi GA',
+        catatan: '',
+      },
+      [],
+      []
+    )
+  );
 });

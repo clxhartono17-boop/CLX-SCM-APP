@@ -4,10 +4,12 @@ import type {
   GoodsReceiptRecord,
   KategoriKebutuhan,
   LogisticRecord,
+  MasterItem,
   MetodeSpk,
   ProcurementRecord,
   QuerySite,
   SpkRecord,
+  StockOpnameRecord,
   StockRecord,
   TipeSpk,
   VendorRecord,
@@ -281,6 +283,94 @@ export function applyGoodsReceiptToStock(
     targetTab: 'Stock GA',
     updatedProject: stockProject,
     updatedGa: updateList(stockGa, 'GA'),
+  };
+}
+
+export interface StockOpnameInput {
+  idOpname?: string;
+  tglOpname: string;
+  kategori: KategoriKebutuhan;
+  kodeMaterial: string;
+  stokOpname: number;
+  minStok?: number;
+  petugas: string;
+  catatan: string;
+}
+
+export function applyStockOpnameToStock(
+  input: StockOpnameInput,
+  currentList: StockRecord[],
+  masterItems: MasterItem[] = []
+): {
+  updatedList: StockRecord[];
+  updatedItem: StockRecord;
+  opnameRecord: StockOpnameRecord;
+} {
+  const safeCount = Number.isFinite(input.stokOpname) ? input.stokOpname : 0;
+  const stokFisik = Math.max(0, Math.round(safeCount));
+  const nextList = currentList.map((item) => ({ ...item }));
+  const existingIdx = nextList.findIndex((item) => item.kodeMaterial === input.kodeMaterial);
+  const existing = existingIdx >= 0 ? nextList[existingIdx] : undefined;
+  const master = masterItems.find((m) => m.materialCode === input.kodeMaterial);
+
+  if (!existing && !master) {
+    throw new Error(`Material '${input.kodeMaterial}' tidak ditemukan di data stok maupun Master Item.`);
+  }
+
+  const namaMaterial = existing?.namaMaterial || master?.materialName || input.kodeMaterial;
+  const spec = existing?.spec || master?.spec || '';
+  const uom = existing?.uom || master?.uom || 'Unit';
+  const hargaSatuan = existing ? existing.hargaSatuan : (master?.price ?? 0);
+  const stokSistem = existing ? existing.stokAkhir : 0;
+  const selisih = stokFisik - stokSistem;
+  const minStok =
+    input.minStok !== undefined && Number.isFinite(input.minStok)
+      ? Math.max(0, Math.round(input.minStok))
+      : (existing?.minStok ?? 5);
+
+  const updatedItem: StockRecord = {
+    kodeMaterial: input.kodeMaterial,
+    namaMaterial,
+    spec,
+    uom,
+    kategori: input.kategori,
+    stokAwal: stokFisik,
+    qtyMasuk: 0,
+    qtyKeluar: 0,
+    stokAkhir: stokFisik,
+    minStok,
+    hargaSatuan,
+    nilaiStok: stokFisik * hargaSatuan,
+    statusStok: calculateStockStatus(stokFisik, minStok),
+  };
+
+  if (existingIdx >= 0) {
+    nextList[existingIdx] = updatedItem;
+  } else {
+    nextList.push(updatedItem);
+  }
+
+  const opnameRecord: StockOpnameRecord = {
+    idOpname: input.idOpname?.trim() || `OPN-${Date.now().toString().slice(-6)}`,
+    tglOpname: input.tglOpname || new Date().toISOString().slice(0, 10),
+    kategori: input.kategori,
+    kodeMaterial: input.kodeMaterial,
+    namaMaterial,
+    spec,
+    uom,
+    stokSistem,
+    stokOpname: stokFisik,
+    selisih,
+    hargaSatuan,
+    nilaiStokBaru: updatedItem.nilaiStok,
+    petugas: input.petugas || 'System',
+    catatan: input.catatan || '',
+  };
+
+  return {
+    updatedList: nextList,
+    updatedItem,
+    opnameRecord,
   };
 }
 

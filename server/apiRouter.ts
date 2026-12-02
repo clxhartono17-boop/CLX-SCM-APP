@@ -32,6 +32,7 @@ import {
   evaluateProcurementSpk,
   resolveSpkAutoFill,
   validateSpkRules,
+  type StockOpnameInput,
 } from '../lib/scmRules';
 import type {
   AuthUser,
@@ -135,10 +136,14 @@ apiRouter.get('/auth/status', async (_req: Request, res: Response) => {
     return;
   }
   try {
-    const users = await scmRepo.getOtorisasiUsers(false);
+    const [users, opnameSheet] = await Promise.all([
+      scmRepo.getOtorisasiUsers(false),
+      scmRepo.ensureStockOpnameSheet().catch(() => null),
+    ]);
     res.json({
       sheetsConnected: true,
       userCount: users.length,
+      stockOpnameSheetReady: Boolean(opnameSheet),
     });
   } catch (err) {
     res.json({
@@ -956,16 +961,109 @@ apiRouter.get(
   requireModule('stock'),
   async (_req: Request, res: Response) => {
     try {
-      const [stockProject, stockGa] = await Promise.all([
+      const [stockProject, stockGa, stockOpnames] = await Promise.all([
         scmRepo.getStockProject(),
         scmRepo.getStockGa(),
+        scmRepo.getStockOpnames(),
       ]);
-      res.json({ stockProject, stockGa });
+      res.json({ stockProject, stockGa, stockOpnames });
     } catch (err) {
       console.error('Stock fetch error:', err);
       res.status(500).json({ error: 'Gagal memuat data Stock Management & Stock GA.' });
     }
   }
+);
+
+apiRouter.get(
+  '/stock/opname',
+  requireAuth,
+  requireModule('stock'),
+  async (_req: Request, res: Response) => {
+    try {
+      const stockOpnames = await scmRepo.getStockOpnames();
+      res.json({ stockOpnames, sheetReady: true });
+    } catch (err) {
+      console.error('Stock Opname fetch error:', err);
+      res.status(500).json({ error: classifyGoogleSheetsError(err) });
+    }
+  }
+);
+
+apiRouter.post(
+  '/stock/opname',
+  requireAuth,
+  requireModule('stock'),
+  safeAsync(async (req: Request, res: Response) => {
+    const b = req.body ?? {};
+    const tglOpname = String(b.tglOpname || new Date().toISOString().slice(0, 10)).trim();
+    const defaultCatatan = String(b.catatan ?? '').trim();
+    const actor = req.authUser?.userName || req.authUser?.email || 'System';
+
+    const rawItems: Array<Record<string, unknown>> = Array.isArray(b.items)
+      ? b.items
+      : b.kodeMaterial
+        ? [b]
+        : [];
+
+    if (rawItems.length === 0) {
+      res.status(400).json({ error: 'Minimal 1 item material wajib dipilih untuk Stock Opname.' });
+      return;
+    }
+
+    const batchId = `OPN-${Date.now().toString().slice(-6)}`;
+    const inputs: StockOpnameInput[] = [];
+
+    for (let i = 0; i < rawItems.length; i++) {
+      const raw = rawItems[i];
+      const kategori = raw.kategori === 'GA' ? 'GA' : 'Material Project';
+      if (!canAdjustStock(req.authUser!, kategori)) {
+        res.status(403).json({
+          error: `Anda tidak memiliki izin melakukan Stock Opname untuk kategori ${kategori}.`,
+        });
+        return;
+      }
+
+      const kodeMaterial = String(raw.kodeMaterial ?? '').trim();
+      if (!kodeMaterial) {
+        res.status(400).json({ error: 'Kode Material wajib dipilih pada setiap baris opname.' });
+        return;
+      }
+
+      const parsedCount = Number(raw.stokOpname);
+      if (raw.stokOpname === '' || raw.stokOpname === undefined || !Number.isFinite(parsedCount) || parsedCount < 0) {
+        res.status(400).json({
+          error: `Hasil Opname untuk material '${kodeMaterial}' wajib berupa angka >= 0.`,
+        });
+        return;
+      }
+
+      const parsedMinStok =
+        raw.minStok !== undefined && raw.minStok !== '' && Number.isFinite(Number(raw.minStok))
+          ? Math.max(0, Math.round(Number(raw.minStok)))
+          : undefined;
+
+      inputs.push({
+        idOpname: rawItems.length > 1 ? `${batchId}-${i + 1}` : batchId,
+        tglOpname,
+        kategori,
+        kodeMaterial,
+        stokOpname: Math.round(parsedCount),
+        minStok: parsedMinStok,
+        petugas: actor,
+        catatan: String(raw.catatan ?? defaultCatatan).trim(),
+      });
+    }
+
+    const result = await scmRepo.recordStockOpname(inputs);
+    void scmRepo.appendAuditLog(
+      req.authUser!.email,
+      req.authUser!.role,
+      'STOCK_OPNAME',
+      inputs.map((x) => `${x.kodeMaterial}:${x.stokOpname}`).join(', '),
+      `TotalItem=${result.records.length}, Tanggal=${tglOpname}`
+    );
+    res.json(result);
+  })
 );
 
 apiRouter.post(

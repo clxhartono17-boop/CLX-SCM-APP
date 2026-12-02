@@ -3,10 +3,12 @@ import { applyRoleBaselinePermissions, formatSheetFlag, parseSheetFlag } from '.
 import {
   aggregateDbPoRecords,
   applyGoodsReceiptToStock,
+  applyStockOpnameToStock,
   calculatePoLineTotal,
   calculateStockStatus,
   computeDashboardSummary,
   computeVendorDynamicMetrics,
+  type StockOpnameInput,
 } from './scmRules';
 import type {
   AuthUser,
@@ -23,6 +25,7 @@ import type {
   ProcurementRecord,
   QuerySite,
   SpkRecord,
+  StockOpnameRecord,
   StockRecord,
   VendorRecord,
 } from './types';
@@ -446,6 +449,25 @@ async function readSheetValuesOptional(range: string, useCache = true): Promise<
     throw err;
   }
 }
+
+export const STOCK_OPNAME_TAB = 'Stock Opname';
+export const STOCK_OPNAME_HEADERS = [
+  'ID Opname',
+  'Tanggal Opname',
+  'Kategori',
+  'Kode Material',
+  'Nama Material',
+  'Spec',
+  'UoM',
+  'Stok Sistem',
+  'Hasil Opname (Stok Awal)',
+  'Selisih',
+  'Harga Satuan',
+  'Nilai Stok Baru',
+  'Petugas',
+  'Catatan',
+];
+const ensuredStockOpnameSheetIds = new Set<string>();
 
 export function parseOtorisasiRows(
   rows: string[][],
@@ -1367,10 +1389,10 @@ export const scmRepo = {
       item.stokAwal,
       item.qtyMasuk,
       item.qtyKeluar,
-      null, // Formula Stok Akhir
+      item.stokAkhir, // Formula preserved automatically by updateSheetRowSafe if cell starts with '='
       item.minStok,
       item.hargaSatuan,
-      null, // Formula Nilai Stok
+      item.nilaiStok, // Formula preserved automatically by updateSheetRowSafe if cell starts with '='
     ];
 
     for (let i = 1; i < rows.length; i++) {
@@ -1385,6 +1407,220 @@ export const scmRepo = {
     }
     await appendSheetRow(`'${tabName}'!A1:K`, rowPayload.map((v) => v ?? ''));
     return item;
+  },
+
+  async ensureStockOpnameSheet(): Promise<{ created: boolean; sheetTitle: string }> {
+    const ctx = requireSheetsClient();
+    if (ensuredStockOpnameSheetIds.has(ctx.sheetId)) {
+      return { created: false, sheetTitle: STOCK_OPNAME_TAB };
+    }
+
+    const meta = await ctx.client.spreadsheets.get({
+      spreadsheetId: ctx.sheetId,
+      fields: 'sheets.properties(sheetId,title)',
+    });
+
+    const existing = meta.data.sheets?.find(
+      (s) => s.properties?.title?.trim().toLowerCase() === STOCK_OPNAME_TAB.toLowerCase()
+    );
+
+    let created = false;
+    let targetSheetId = existing?.properties?.sheetId ?? undefined;
+    const actualTitle = existing?.properties?.title ?? STOCK_OPNAME_TAB;
+
+    if (!existing) {
+      const addRes = await ctx.client.spreadsheets.batchUpdate({
+        spreadsheetId: ctx.sheetId,
+        requestBody: {
+          requests: [
+            {
+              addSheet: {
+                properties: {
+                  title: STOCK_OPNAME_TAB,
+                  gridProperties: {
+                    frozenRowCount: 1,
+                  },
+                },
+              },
+            },
+          ],
+        },
+      });
+      targetSheetId = addRes.data.replies?.[0]?.addSheet?.properties?.sheetId ?? undefined;
+      created = true;
+    }
+
+    const headerRows = await readSheetValuesOptional(`'${actualTitle}'!A1:N1`, false);
+    const firstRow = headerRows[0] ?? [];
+    const hasHeader = firstRow.some((cell) => cell.trim() !== '');
+
+    if (created || !hasHeader) {
+      await ctx.client.spreadsheets.values.update({
+        spreadsheetId: ctx.sheetId,
+        range: `'${actualTitle}'!A1:N1`,
+        valueInputOption: 'USER_ENTERED',
+        requestBody: { values: [STOCK_OPNAME_HEADERS] },
+      });
+
+      if (targetSheetId !== undefined) {
+        try {
+          await ctx.client.spreadsheets.batchUpdate({
+            spreadsheetId: ctx.sheetId,
+            requestBody: {
+              requests: [
+                {
+                  repeatCell: {
+                    range: {
+                      sheetId: targetSheetId,
+                      startRowIndex: 0,
+                      endRowIndex: 1,
+                      startColumnIndex: 0,
+                      endColumnIndex: STOCK_OPNAME_HEADERS.length,
+                    },
+                    cell: {
+                      userEnteredFormat: {
+                        backgroundColor: { red: 0.059, green: 0.298, blue: 0.506 },
+                        textFormat: {
+                          bold: true,
+                          foregroundColor: { red: 1, green: 1, blue: 1 },
+                        },
+                        horizontalAlignment: 'CENTER',
+                        verticalAlignment: 'MIDDLE',
+                      },
+                    },
+                    fields:
+                      'userEnteredFormat(backgroundColor,textFormat,horizontalAlignment,verticalAlignment)',
+                  },
+                },
+              ],
+            },
+          });
+        } catch {
+          // Non-fatal if styling fails
+        }
+      }
+    }
+
+    ensuredStockOpnameSheetIds.add(ctx.sheetId);
+    return { created, sheetTitle: actualTitle };
+  },
+
+  async getStockOpnames(): Promise<StockOpnameRecord[]> {
+    await this.ensureStockOpnameSheet();
+    const rows = await readSheetValuesOptional(`'${STOCK_OPNAME_TAB}'!A1:N`);
+    if (rows.length < 2) return [];
+    const headers = headerIndexMap(rows[0]);
+    const list: StockOpnameRecord[] = rows
+      .slice(1)
+      .filter((r) => Boolean(colVal(r, headers, 'Kode Material', 'ID Opname')))
+      .map((r, idx) => {
+        const rawCat = colVal(r, headers, 'Kategori');
+        const kategori: KategoriKebutuhan =
+          rawCat.toUpperCase() === 'GA' ? 'GA' : 'Material Project';
+        const stokSistem = parseNumber(colVal(r, headers, 'Stok Sistem'));
+        const stokOpname = parseNumber(
+          colVal(r, headers, 'Hasil Opname (Stok Awal)', 'Hasil Opname', 'Stok Opname')
+        );
+        const rawSelisih = colVal(r, headers, 'Selisih');
+        const selisih = rawSelisih !== '' ? parseNumber(rawSelisih) : stokOpname - stokSistem;
+        const hargaSatuan = parseNumber(colVal(r, headers, 'Harga Satuan'));
+        const nilaiStokBaru =
+          parseNumber(colVal(r, headers, 'Nilai Stok Baru')) || stokOpname * hargaSatuan;
+        return {
+          idOpname: colVal(r, headers, 'ID Opname') || `OPN-${idx + 1}`,
+          tglOpname: parseSheetDate(colVal(r, headers, 'Tanggal Opname', 'Tgl Opname')),
+          kategori,
+          kodeMaterial: colVal(r, headers, 'Kode Material'),
+          namaMaterial: colVal(r, headers, 'Nama Material'),
+          spec: colVal(r, headers, 'Spec'),
+          uom: colVal(r, headers, 'UoM', 'Uom'),
+          stokSistem,
+          stokOpname,
+          selisih,
+          hargaSatuan,
+          nilaiStokBaru,
+          petugas: colVal(r, headers, 'Petugas'),
+          catatan: colVal(r, headers, 'Catatan'),
+        };
+      });
+    return list.reverse();
+  },
+
+  async recordStockOpname(inputs: StockOpnameInput[]): Promise<{
+    records: StockOpnameRecord[];
+    stockProject: StockRecord[];
+    stockGa: StockRecord[];
+    sheetCreated: boolean;
+  }> {
+    const { created } = await this.ensureStockOpnameSheet();
+    let [stockProject, stockGa, masterItems] = await Promise.all([
+      this.getStockProject(),
+      this.getStockGa(),
+      this.getMasterItems(),
+    ]);
+
+    const records: StockOpnameRecord[] = [];
+
+    for (const input of inputs) {
+      const isGa = input.kategori === 'GA';
+      const tabName = isGa ? 'Stock GA' : 'Stock Management';
+      const currentList = isGa ? stockGa : stockProject;
+      const result = applyStockOpnameToStock(input, currentList, masterItems);
+
+      if (isGa) {
+        stockGa = result.updatedList;
+      } else {
+        stockProject = result.updatedList;
+      }
+
+      // 1. Update Stok Awal = Hasil Opname (Qty Masuk = 0, Qty Keluar = 0)
+      await this.upsertStockItem(tabName, result.updatedItem);
+
+      // 2. Catat histori ke tab "Stock Opname"
+      const rec = result.opnameRecord;
+      await appendSheetRow(`'${STOCK_OPNAME_TAB}'!A1:N`, [
+        rec.idOpname,
+        rec.tglOpname,
+        rec.kategori,
+        rec.kodeMaterial,
+        rec.namaMaterial,
+        rec.spec,
+        rec.uom,
+        rec.stokSistem,
+        rec.stokOpname,
+        rec.selisih,
+        rec.hargaSatuan,
+        rec.nilaiStokBaru,
+        rec.petugas,
+        rec.catatan,
+      ]);
+
+      // 3. Catat ke tab Mutasi Stok (jika ada)
+      await appendSheetRowOptional("'Mutasi Stok'!A1:I", [
+        rec.tglOpname,
+        tabName,
+        rec.kodeMaterial,
+        rec.namaMaterial,
+        'OPNAME (STOK AWAL)',
+        rec.selisih,
+        rec.stokOpname,
+        rec.idOpname,
+        rec.petugas,
+      ]);
+
+      records.push(rec);
+    }
+
+    invalidateSheetCache('Stock Management');
+    invalidateSheetCache('Stock GA');
+    invalidateSheetCache(STOCK_OPNAME_TAB);
+
+    return {
+      records,
+      stockProject,
+      stockGa,
+      sheetCreated: created,
+    };
   },
 
   async recordStockAdjustment(

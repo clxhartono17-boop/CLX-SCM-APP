@@ -237,6 +237,23 @@ export interface StockRecord {
   statusStok: 'Aman' | 'Perlu Restock' | 'Habis';
 }
 
+export interface StockOpnameRecord {
+  idOpname: string;
+  tglOpname: string;
+  kategori: KategoriKebutuhan;
+  kodeMaterial: string;
+  namaMaterial: string;
+  spec: string;
+  uom: string;
+  stokSistem: number;
+  stokOpname: number;
+  selisih: number;
+  hargaSatuan: number;
+  nilaiStokBaru: number;
+  petugas: string;
+  catatan: string;
+}
+
 export interface DashboardSummary {
   kpi: {
     totalSiteBaseline: number;
