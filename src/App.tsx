@@ -1,21 +1,45 @@
-import React from 'react';
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import React, { Suspense, lazy } from 'react';
+import { BrowserRouter, Link, Navigate, Route, Routes } from 'react-router-dom';
 import { ShieldAlert } from 'lucide-react';
 import { canAccessModule, getDefaultRouteForUser, type AppModule } from '../lib/rbac';
-import { ErrorBoundary } from './components/ErrorBoundary';
 import { Layout } from './components/Layout';
 import { AuthProvider, useAuth } from './context/AuthContext';
-import { ConfigurationPage } from './pages/ConfigurationPage';
-import { DashboardPage } from './pages/DashboardPage';
-import { DbPoPage } from './pages/DbPoPage';
-import { GaReadinessPage } from './pages/GaReadinessPage';
-import { GoodsReceiptPage } from './pages/GoodsReceiptPage';
 import { LoginPage } from './pages/LoginPage';
-import { LogisticsPage } from './pages/LogisticsPage';
-import { ProcurementPage } from './pages/ProcurementPage';
-import { SpkPage } from './pages/SpkPage';
-import { StockPage } from './pages/StockPage';
-import { VendorsPage } from './pages/VendorsPage';
+
+// Code-splitting per halaman agar bundle awal (login) tetap ringan.
+const ConfigurationPage = lazy(() =>
+  import('./pages/ConfigurationPage').then((m) => ({ default: m.ConfigurationPage }))
+);
+const DashboardPage = lazy(() =>
+  import('./pages/DashboardPage').then((m) => ({ default: m.DashboardPage }))
+);
+const DbPoPage = lazy(() => import('./pages/DbPoPage').then((m) => ({ default: m.DbPoPage })));
+const GaReadinessPage = lazy(() =>
+  import('./pages/GaReadinessPage').then((m) => ({ default: m.GaReadinessPage }))
+);
+const GoodsReceiptPage = lazy(() =>
+  import('./pages/GoodsReceiptPage').then((m) => ({ default: m.GoodsReceiptPage }))
+);
+const LogisticsPage = lazy(() =>
+  import('./pages/LogisticsPage').then((m) => ({ default: m.LogisticsPage }))
+);
+const ProcurementPage = lazy(() =>
+  import('./pages/ProcurementPage').then((m) => ({ default: m.ProcurementPage }))
+);
+const SpkPage = lazy(() => import('./pages/SpkPage').then((m) => ({ default: m.SpkPage })));
+const StockPage = lazy(() => import('./pages/StockPage').then((m) => ({ default: m.StockPage })));
+const TracePage = lazy(() => import('./pages/TracePage').then((m) => ({ default: m.TracePage })));
+const VendorsPage = lazy(() =>
+  import('./pages/VendorsPage').then((m) => ({ default: m.VendorsPage }))
+);
+
+function PageFallback() {
+  return (
+    <div className="flex min-h-screen items-center justify-center bg-[#F7F9FC]" role="status">
+      <div className="text-sm font-medium text-slate-600">Memuat halaman...</div>
+    </div>
+  );
+}
 
 function RequireModule({
   module,
@@ -62,12 +86,12 @@ function RequireModule({
           </p>
           {defaultRoute && defaultRoute !== `/${module}` && activeFlags.length > 0 && (
             <div className="mt-4">
-              <a
-                href={defaultRoute}
+              <Link
+                to={defaultRoute}
                 className="inline-flex items-center rounded-lg bg-[#0F4C81] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0A365C]"
               >
                 Buka Modul yang Diizinkan
-              </a>
+              </Link>
             </div>
           )}
         </div>
@@ -86,10 +110,10 @@ function RootRedirect() {
 
 export default function App() {
   return (
-    <ErrorBoundary>
-      <BrowserRouter>
-        <AuthProvider>
-          <Routes>
+    <BrowserRouter>
+      <AuthProvider>
+        <Suspense fallback={<PageFallback />}>
+        <Routes>
           <Route path="/login" element={<LoginPage />} />
           <Route
             path="/dashboard"
@@ -156,6 +180,14 @@ export default function App() {
             }
           />
           <Route
+            path="/trace"
+            element={
+              <RequireModule module="trace">
+                <TracePage />
+              </RequireModule>
+            }
+          />
+          <Route
             path="/stock"
             element={
               <RequireModule module="stock">
@@ -172,10 +204,10 @@ export default function App() {
             }
           />
           <Route path="/" element={<RootRedirect />} />
-            <Route path="*" element={<RootRedirect />} />
-          </Routes>
-        </AuthProvider>
-      </BrowserRouter>
-    </ErrorBoundary>
+          <Route path="*" element={<RootRedirect />} />
+        </Routes>
+        </Suspense>
+      </AuthProvider>
+    </BrowserRouter>
   );
 }

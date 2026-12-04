@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import type { AuthUser } from '../../lib/types';
-import { apiFetch, setAuthToken } from '../utils/apiClient';
+import { apiFetch, onUnauthorized, setAuthToken } from '../utils/apiClient';
 
 interface AuthContextValue {
   user: AuthUser | null;
@@ -35,6 +35,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     refreshSession();
   }, [refreshSession]);
 
+  // Sesi berakhir saat aplikasi sedang dipakai: kembalikan ke halaman login alih-alih error acak di tiap halaman.
+  useEffect(
+    () =>
+      onUnauthorized(() => {
+        setAuthToken(null);
+        setUser(null);
+      }),
+    []
+  );
+
   const login = useCallback(async (identifier: string, password: string) => {
     const res = await apiFetch<{
       user: AuthUser;
@@ -49,9 +59,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const logout = useCallback(async () => {
-    await apiFetch('/api/auth/logout', { method: 'POST' });
-    setAuthToken(null);
-    setUser(null);
+    try {
+      await apiFetch('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // Tetap keluar di sisi klien walaupun request logout gagal (mis. offline).
+    } finally {
+      setAuthToken(null);
+      setUser(null);
+    }
   }, []);
 
   return (

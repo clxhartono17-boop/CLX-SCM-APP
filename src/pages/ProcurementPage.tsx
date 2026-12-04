@@ -286,23 +286,11 @@ export function ProcurementPage() {
                 options={spks.map((s) => ({
                   value: s.noSpk,
                   label: `${s.siteId} — ${s.namaLokasi}`,
-                  sublabel: `Tipe: ${s.tipeSpk} · Metode: ${s.metodeSpk} · CSO: ${s.approvalCso} · Mitra: ${s.mitra}`,
+                  sublabel: `Tipe: ${s.tipeSpk} · Metode: ${s.metodeSpk} · Mitra: ${s.mitra}`,
                 }))}
               />
             </div>
           </div>
-
-          {selectedSpk && selectedSpk.approvalCso !== 'Approved' && (
-            <div className="flex items-start gap-2.5 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-900">
-              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-700" />
-              <div>
-                <div className="font-bold">SPK Belum Disetujui ({selectedSpk.approvalCso})</div>
-                <div className="mt-0.5">
-                  Pengajuan PO hanya dapat dibuat untuk SPK berstatus Approval Approved.
-                </div>
-              </div>
-            </div>
-          )}
 
           {/* Automatic SPK Method Status Banner */}
           {selectedSpk && (
@@ -461,12 +449,7 @@ export function ProcurementPage() {
             </button>
             <button
               type="submit"
-              disabled={
-                saving ||
-                spkEval.mode === 'turnkey_exempt' ||
-                !kodeMaterial ||
-                (selectedSpk ? selectedSpk.approvalCso !== 'Approved' : true)
-              }
+              disabled={saving || spkEval.mode === 'turnkey_exempt' || !kodeMaterial}
               className="rounded-lg bg-[#0F4C81] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0A365C] disabled:cursor-not-allowed disabled:opacity-50"
             >
               {saving ? 'Menyimpan...' : 'Simpan Pengajuan PO'}

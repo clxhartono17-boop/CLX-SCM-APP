@@ -10,7 +10,8 @@ import { StatusBadge } from '../components/StatusBadge';
 import { useAuth } from '../context/AuthContext';
 import { apiFetch } from '../utils/apiClient';
 import { formatDateShort } from '../utils/format';
-import { generateGrPdf } from '../utils/pdfGenerator';
+import { generateGrPdf } from '../utils/pdfLoader';
+import { calculateReceivedQty } from '../../lib/scmRules';
 
 export function GoodsReceiptPage() {
   const { user } = useAuth();
@@ -59,14 +60,33 @@ export function GoodsReceiptPage() {
     [procurements, selectedPoLineKey]
   );
 
+  // Sisa qty yang belum diterima untuk satu baris PO (total qty PO dikurangi GR yang menambah stok).
+  const getRemainingQty = (line: { noPo: string; kodeMaterial: string }) => {
+    const qtyPo = procurements
+      .filter((p) => p.noPo === line.noPo && p.kodeMaterial === line.kodeMaterial)
+      .reduce((sum, p) => sum + p.qty, 0);
+    return Math.max(0, qtyPo - calculateReceivedQty(goodsReceipts, line.noPo, line.kodeMaterial));
+  };
+
+  const suggestNoGr = () => {
+    const taken = new Set(goodsReceipts.map((g) => g.noGr));
+    let n = goodsReceipts.length + 1;
+    let candidate = `GR-CLX-${String(n).padStart(3, '0')}`;
+    while (taken.has(candidate)) {
+      n += 1;
+      candidate = `GR-CLX-${String(n).padStart(3, '0')}`;
+    }
+    return candidate;
+  };
+
   const openCreate = () => {
     setError('');
     setNotice('');
-    setNoGr(`GR-CLX-${String(goodsReceipts.length + 1).padStart(3, '0')}`);
+    setNoGr(suggestNoGr());
     const firstLine = procurements[0];
     setSelectedPoLineKey(firstLine ? `${firstLine.noPo}::${firstLine.kodeMaterial}` : '');
     setNoDo('');
-    setQtyDiterima(firstLine?.qty ?? 1);
+    setQtyDiterima(firstLine ? Math.max(1, getRemainingQty(firstLine)) : 1);
     setStatusPenerimaan('Diterima Penuh');
     setPenerimaLogistik(user?.userName ?? '');
     setCatatan('');
@@ -76,7 +96,7 @@ export function GoodsReceiptPage() {
   const handleSelectPoLine = (key: string) => {
     setSelectedPoLineKey(key);
     const line = procurements.find((p) => `${p.noPo}::${p.kodeMaterial}` === key);
-    if (line) setQtyDiterima(line.qty);
+    if (line) setQtyDiterima(Math.max(1, getRemainingQty(line)));
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -356,6 +376,11 @@ export function GoodsReceiptPage() {
                 onChange={(e) => setQtyDiterima(Math.max(0, Number(e.target.value)))}
                 className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm tabular-nums"
               />
+              {selectedPoLine && (
+                <p className="mt-1 text-[11px] text-slate-500">
+                  Sisa belum diterima: {getRemainingQty(selectedPoLine)} {selectedPoLine.uom}
+                </p>
+              )}
             </div>
             <div>
               <label htmlFor="gr-status" className="mb-1 block text-xs font-semibold text-slate-700">

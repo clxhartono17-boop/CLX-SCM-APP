@@ -10,6 +10,7 @@ export type AppModule =
   | 'logistics'
   | 'goods-receipt'
   | 'stock'
+  | 'trace'
   | 'configuration';
 
 export function isAdminRole(user: AuthUser | null): boolean {
@@ -26,7 +27,17 @@ export function isAdminRole(user: AuthUser | null): boolean {
 export function isManagementOrConfigRole(user: AuthUser | null): boolean {
   if (!user) return false;
   if (isAdminRole(user)) return true;
-  return Boolean(user.permissions.configuration);
+  if (user.permissions.configuration) return true;
+  const roleLower = (user.role ?? '').toLowerCase();
+  return (
+    roleLower.includes('coo') ||
+    roleLower.includes('cfo') ||
+    roleLower.includes('head') ||
+    roleLower.includes('manager') ||
+    roleLower.includes('director') ||
+    roleLower.includes('direktur') ||
+    roleLower.includes('lead')
+  );
 }
 
 export function canAccessModule(user: AuthUser | null, module: AppModule): boolean {
@@ -38,6 +49,8 @@ export function canAccessModule(user: AuthUser | null, module: AppModule): boole
 
   switch (module) {
     case 'dashboard':
+      return Boolean(p.scm || p.ga || p.procurement || p.vm || p.logistic || coo || cfo);
+    case 'trace':
       return Boolean(p.scm || p.ga || p.procurement || p.vm || p.logistic || coo || cfo);
     case 'vendors':
       return Boolean(p.scm || p.vm || p.procurement);
@@ -104,13 +117,26 @@ export function canEditScm(user: AuthUser | null): boolean {
 export function canApproveCOO(user: AuthUser | null): boolean {
   if (!user) return false;
   if (isAdminRole(user)) return true;
-  return Boolean(user.permissions.approvalCOO);
+  if (user.permissions.approvalCOO) return true;
+  const roleLower = (user.role ?? '').toLowerCase();
+  return (
+    roleLower.includes('coo') ||
+    roleLower.includes('chief operating') ||
+    roleLower.includes('direktur') ||
+    roleLower.includes('director')
+  );
 }
 
 export function canApproveCFO(user: AuthUser | null): boolean {
   if (!user) return false;
   if (isAdminRole(user)) return true;
-  return Boolean(user.permissions.approvalCFO);
+  if (user.permissions.approvalCFO) return true;
+  const roleLower = (user.role ?? '').toLowerCase();
+  return (
+    roleLower.includes('cfo') ||
+    roleLower.includes('chief financial') ||
+    roleLower.includes('finance')
+  );
 }
 
 export function getDefaultRouteForUser(user: AuthUser | null): string {
@@ -202,16 +228,15 @@ export function applyRoleBaselinePermissions(
     };
   }
 
-  // Only apply baseline role defaults during sheet parse if explicit columns are empty/missing
   if (rawFlagsEmpty) {
     if (r.includes('coo') || r.includes('chief operating')) {
       next.scm = true;
-      if (next.approvalCOO === undefined) next.approvalCOO = true;
-      if (next.configuration === undefined) next.configuration = true;
+      next.approvalCOO = true;
+      next.configuration = true;
     }
     if (r.includes('cfo') || r.includes('chief financial')) {
       next.procurement = true;
-      if (next.approvalCFO === undefined) next.approvalCFO = true;
+      next.approvalCFO = true;
     }
     if (r.includes('scm')) next.scm = true;
     if (r.includes('procurement')) next.procurement = true;

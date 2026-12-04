@@ -1,8 +1,11 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { apiRouter } from './apiRouter';
+import { securityHeaders } from './security';
 
 const app = express();
 app.set('trust proxy', 1);
+app.disable('x-powered-by');
+app.use(securityHeaders);
 
 app.use('/api', apiRouter);
 

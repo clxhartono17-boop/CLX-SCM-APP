@@ -9,7 +9,7 @@ import { getApprovalTone, StatusBadge } from '../components/StatusBadge';
 import { useAuth } from '../context/AuthContext';
 import { apiFetch } from '../utils/apiClient';
 import { formatDateShort, formatRupiah } from '../utils/format';
-import { generatePoPdf } from '../utils/pdfGenerator';
+import { generatePoPdf } from '../utils/pdfLoader';
 
 export function DbPoPage() {
   const { user } = useAuth();
@@ -49,7 +49,7 @@ export function DbPoPage() {
   const handleCfoDecision = async (noPo: string, decision: 'Approved' | 'Rejected') => {
     setError('');
     try {
-      const res = await apiFetch<{ dbPos: DbPoRecord[] }>('/api/db-po/update', {
+      const res = await apiFetch<{ dbPos: DbPoRecord[] }>('/api/db-po', {
         method: 'PUT',
         body: JSON.stringify({ noPo, approvalCfo: decision }),
       });
@@ -70,10 +70,13 @@ export function DbPoPage() {
     if (!editTarget) return;
     setSaving(true);
     try {
-      const res = await apiFetch<{ dbPos: DbPoRecord[] }>('/api/db-po/update', {
-        method: 'PUT',
-        body: JSON.stringify({ noPo: editTarget.noPo, statusPo, linkPdfPo }),
-      });
+      const res = await apiFetch<{ dbPos: DbPoRecord[] }>(
+        '/api/db-po',
+        {
+          method: 'PUT',
+          body: JSON.stringify({ noPo: editTarget.noPo, statusPo, linkPdfPo }),
+        }
+      );
       setDbPos(res.dbPos);
       setEditTarget(null);
     } catch (err) {
@@ -247,9 +250,6 @@ export function DbPoPage() {
               <option value="Closed">Closed</option>
               <option value="Cancelled">Cancelled</option>
             </select>
-            <p className="mt-1 text-[11px] text-slate-500">
-              Catatan: Status PO otomatis berubah menjadi Partial GR / Closed saat Goods Receipt tercatat.
-            </p>
           </div>
           <div>
             <label htmlFor="dbpo-link" className="mb-1.5 block text-xs font-semibold text-slate-700">

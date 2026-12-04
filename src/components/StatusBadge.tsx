@@ -1,5 +1,4 @@
 import React from 'react';
-import { AlertCircle, CheckCircle2, Clock, Info, XCircle } from 'lucide-react';
 
 type Tone = 'brand' | 'success' | 'warning' | 'danger' | 'neutral';
 
@@ -11,21 +10,12 @@ const TONE_CLASSES: Record<Tone, string> = {
   neutral: 'bg-slate-100 text-slate-700 border-slate-200',
 };
 
-const TONE_ICON: Record<Tone, React.ReactNode> = {
-  brand: <Info className="h-3 w-3 shrink-0" aria-hidden="true" />,
-  success: <CheckCircle2 className="h-3 w-3 shrink-0" aria-hidden="true" />,
-  warning: <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />,
-  danger: <XCircle className="h-3 w-3 shrink-0" aria-hidden="true" />,
-  neutral: <AlertCircle className="h-3 w-3 shrink-0" aria-hidden="true" />,
-};
-
 export function StatusBadge({ label, tone = 'neutral' }: { label: string; tone?: Tone }) {
   return (
     <span
-      className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-xs font-medium whitespace-nowrap ${TONE_CLASSES[tone]}`}
+      className={`inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-medium whitespace-nowrap ${TONE_CLASSES[tone]}`}
     >
-      {TONE_ICON[tone]}
-      <span>{label}</span>
+      {label}
     </span>
   );
 }

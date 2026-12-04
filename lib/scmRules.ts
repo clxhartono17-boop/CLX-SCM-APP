@@ -4,12 +4,10 @@ import type {
   GoodsReceiptRecord,
   KategoriKebutuhan,
   LogisticRecord,
-  MasterItem,
   MetodeSpk,
   ProcurementRecord,
   QuerySite,
   SpkRecord,
-  StockOpnameRecord,
   StockRecord,
   TipeSpk,
   VendorRecord,
@@ -51,7 +49,7 @@ export function validateSpkRules(
     return {
       valid: false,
       normalizedMetode: metodeSpk,
-      error: 'Untuk Tipe SPK Cons, Kategori / Metode SPK wajib dipilih: CLX, Mandiri, atau Turnkey.',
+      error: 'Untuk Tipe SPK Cons, Kategori / Metode SPK wajib dipilih: CLX atau Turnkey.',
     };
   }
   return { valid: true, normalizedMetode: metodeSpk };
@@ -98,23 +96,16 @@ export function calculatePoLineTotal(qty: number, unitPrice: number): number {
   return Math.round(safeQty * safePrice);
 }
 
-export function getConfiguredPpnRate(): number {
-  const raw = Number(process.env.PPN_RATE);
-  if (Number.isFinite(raw) && raw >= 0 && raw <= 1) return raw;
-  return 0.11;
-}
-
-export function calculatePoTaxSummary(totalNilaiPo: number, ppnRate = getConfiguredPpnRate()) {
+export function calculatePoTaxSummary(totalNilaiPo: number) {
   const subtotal = Math.max(0, Math.round(totalNilaiPo));
-  const ppn11 = Math.round(subtotal * ppnRate);
+  const ppn11 = Math.round(subtotal * 0.11);
   const grandTotal = subtotal + ppn11;
   return { subtotal, ppn11, grandTotal };
 }
 
 export function aggregateDbPoRecords(
   procurements: ProcurementRecord[],
-  existingMeta: Map<string, Partial<DbPoRecord>> = new Map(),
-  goodsReceipts: GoodsReceiptRecord[] = []
+  existingMeta: Map<string, Partial<DbPoRecord>> = new Map()
 ): DbPoRecord[] {
   const groups = new Map<string, ProcurementRecord[]>();
   for (const row of procurements) {
@@ -124,29 +115,12 @@ export function aggregateDbPoRecords(
     groups.set(row.noPo, list);
   }
 
-  const grReceivedByPo = new Map<string, number>();
-  for (const gr of goodsReceipts) {
-    if (
-      gr.noPo &&
-      (gr.statusPenerimaan === 'Diterima Penuh' || gr.statusPenerimaan === 'Diterima Sebagian')
-    ) {
-      grReceivedByPo.set(gr.noPo, (grReceivedByPo.get(gr.noPo) ?? 0) + gr.qtyDiterima);
-    }
-  }
-
   const results: DbPoRecord[] = [];
   for (const [noPo, items] of groups.entries()) {
     const first = items[0];
     const totalNilaiPo = items.reduce((acc, item) => acc + item.totalHarga, 0);
-    const totalQtyPo = items.reduce((acc, item) => acc + item.qty, 0);
-    const totalQtyReceived = grReceivedByPo.get(noPo) ?? 0;
     const { ppn11, grandTotal } = calculatePoTaxSummary(totalNilaiPo);
     const meta = existingMeta.get(noPo);
-
-    let derivedStatus: DbPoRecord['statusPo'] = meta?.statusPo ?? 'Open';
-    if (meta?.statusPo !== 'Cancelled' && goodsReceipts.length > 0 && totalQtyReceived > 0) {
-      derivedStatus = totalQtyReceived >= totalQtyPo ? 'Closed' : 'Partial GR';
-    }
 
     results.push({
       noPo,
@@ -162,7 +136,7 @@ export function aggregateDbPoRecords(
       grandTotal,
       termin: first.termin,
       approvalCfo: meta?.approvalCfo ?? first.approvalCfo,
-      statusPo: derivedStatus,
+      statusPo: meta?.statusPo ?? 'Open',
       linkPdfPo: meta?.linkPdfPo ?? '',
       catatan: meta?.catatan ?? first.catatan ?? '',
     });
@@ -286,94 +260,6 @@ export function applyGoodsReceiptToStock(
   };
 }
 
-export interface StockOpnameInput {
-  idOpname?: string;
-  tglOpname: string;
-  kategori: KategoriKebutuhan;
-  kodeMaterial: string;
-  stokOpname: number;
-  minStok?: number;
-  petugas: string;
-  catatan: string;
-}
-
-export function applyStockOpnameToStock(
-  input: StockOpnameInput,
-  currentList: StockRecord[],
-  masterItems: MasterItem[] = []
-): {
-  updatedList: StockRecord[];
-  updatedItem: StockRecord;
-  opnameRecord: StockOpnameRecord;
-} {
-  const safeCount = Number.isFinite(input.stokOpname) ? input.stokOpname : 0;
-  const stokFisik = Math.max(0, Math.round(safeCount));
-  const nextList = currentList.map((item) => ({ ...item }));
-  const existingIdx = nextList.findIndex((item) => item.kodeMaterial === input.kodeMaterial);
-  const existing = existingIdx >= 0 ? nextList[existingIdx] : undefined;
-  const master = masterItems.find((m) => m.materialCode === input.kodeMaterial);
-
-  if (!existing && !master) {
-    throw new Error(`Material '${input.kodeMaterial}' tidak ditemukan di data stok maupun Master Item.`);
-  }
-
-  const namaMaterial = existing?.namaMaterial || master?.materialName || input.kodeMaterial;
-  const spec = existing?.spec || master?.spec || '';
-  const uom = existing?.uom || master?.uom || 'Unit';
-  const hargaSatuan = existing ? existing.hargaSatuan : (master?.price ?? 0);
-  const stokSistem = existing ? existing.stokAkhir : 0;
-  const selisih = stokFisik - stokSistem;
-  const minStok =
-    input.minStok !== undefined && Number.isFinite(input.minStok)
-      ? Math.max(0, Math.round(input.minStok))
-      : (existing?.minStok ?? 5);
-
-  const updatedItem: StockRecord = {
-    kodeMaterial: input.kodeMaterial,
-    namaMaterial,
-    spec,
-    uom,
-    kategori: input.kategori,
-    stokAwal: stokFisik,
-    qtyMasuk: 0,
-    qtyKeluar: 0,
-    stokAkhir: stokFisik,
-    minStok,
-    hargaSatuan,
-    nilaiStok: stokFisik * hargaSatuan,
-    statusStok: calculateStockStatus(stokFisik, minStok),
-  };
-
-  if (existingIdx >= 0) {
-    nextList[existingIdx] = updatedItem;
-  } else {
-    nextList.push(updatedItem);
-  }
-
-  const opnameRecord: StockOpnameRecord = {
-    idOpname: input.idOpname?.trim() || `OPN-${Date.now().toString().slice(-6)}`,
-    tglOpname: input.tglOpname || new Date().toISOString().slice(0, 10),
-    kategori: input.kategori,
-    kodeMaterial: input.kodeMaterial,
-    namaMaterial,
-    spec,
-    uom,
-    stokSistem,
-    stokOpname: stokFisik,
-    selisih,
-    hargaSatuan,
-    nilaiStokBaru: updatedItem.nilaiStok,
-    petugas: input.petugas || 'System',
-    catatan: input.catatan || '',
-  };
-
-  return {
-    updatedList: nextList,
-    updatedItem,
-    opnameRecord,
-  };
-}
-
 export function computeVendorDynamicMetrics(
   vendors: VendorRecord[],
   spks: SpkRecord[],
@@ -382,9 +268,7 @@ export function computeVendorDynamicMetrics(
   return vendors.map((vendor) => {
     const activeSpkCount = spks.filter(
       (s) =>
-        (s.idVendor
-          ? s.idVendor === vendor.idVendor
-          : s.mitra.toLowerCase() === vendor.namaVendor.toLowerCase()) &&
+        s.mitra.toLowerCase() === vendor.namaVendor.toLowerCase() &&
         (s.statusSpk === 'Aktif' || s.statusSpk === 'Active')
     ).length;
     const totalPoValue = procurements
@@ -399,13 +283,6 @@ export function computeVendorDynamicMetrics(
   });
 }
 
-function isIsoDateOnOrBefore(a: string, b: string): boolean {
-  const ta = Date.parse(a);
-  const tb = Date.parse(b);
-  if (Number.isNaN(ta) || Number.isNaN(tb)) return a <= b;
-  return ta <= tb;
-}
-
 export function computeDashboardSummary(params: {
   sites: QuerySite[];
   spks: SpkRecord[];
@@ -414,39 +291,20 @@ export function computeDashboardSummary(params: {
   goodsReceipts: GoodsReceiptRecord[];
   stockProject: StockRecord[];
   stockGa: StockRecord[];
-  todayIso?: string;
 }): DashboardSummary {
   const { sites, spks, procurements, logistics, goodsReceipts, stockProject, stockGa } = params;
-  const todayIso = params.todayIso ?? new Date().toISOString().slice(0, 10);
 
   const totalNilaiPoProcurement = procurements.reduce((sum, p) => sum + p.totalHarga, 0);
 
-  const effectiveLogistics = logistics.map((l) => {
-    if (
-      l.statusPengiriman !== 'Tiba di Site' &&
-      l.statusPengiriman !== 'Tidak Perlu Kirim (Turnkey)' &&
-      l.estimasiTiba &&
-      l.estimasiTiba !== '-' &&
-      !isIsoDateOnOrBefore(todayIso, l.estimasiTiba)
-    ) {
-      return { ...l, statusPengiriman: 'Terlambat' as const };
-    }
-    return l;
-  });
-
-  const shippableDeliveries = effectiveLogistics.filter(
+  const shippableDeliveries = logistics.filter(
     (l) => l.statusPengiriman !== 'Tidak Perlu Kirim (Turnkey)'
   );
-  const arrivedDeliveries = shippableDeliveries.filter((l) => l.statusPengiriman === 'Tiba di Site');
-  const onTimeCount = arrivedDeliveries.filter((l) => {
-    if (l.tglTibaAktual && l.tglTibaAktual !== '-' && l.estimasiTiba && l.estimasiTiba !== '-') {
-      return isIsoDateOnOrBefore(l.tglTibaAktual, l.estimasiTiba);
-    }
-    return true;
-  }).length;
+  const onTimeOrDelivered = shippableDeliveries.filter(
+    (l) => l.statusPengiriman === 'Tiba di Site'
+  ).length;
   const tingkatKetepatanPengiriman =
     shippableDeliveries.length > 0
-      ? Math.round((onTimeCount / shippableDeliveries.length) * 100)
+      ? Math.round((onTimeOrDelivered / shippableDeliveries.length) * 100)
       : 100;
 
   const woCount = sites.filter((s) => Boolean(s.ssWoNumber || s.consWoNumber)).length;
@@ -460,11 +318,11 @@ export function computeDashboardSummary(params: {
   };
 
   const deliveryStatusCounts = {
-    'Tiba di Site': effectiveLogistics.filter((l) => l.statusPengiriman === 'Tiba di Site').length,
-    'Dalam Pengiriman': effectiveLogistics.filter((l) => l.statusPengiriman === 'Dalam Pengiriman').length,
-    'Menunggu Pickup': effectiveLogistics.filter((l) => l.statusPengiriman === 'Menunggu Pickup').length,
-    Terlambat: effectiveLogistics.filter((l) => l.statusPengiriman === 'Terlambat').length,
-    Turnkey: effectiveLogistics.filter((l) => l.statusPengiriman === 'Tidak Perlu Kirim (Turnkey)').length,
+    'Tiba di Site': logistics.filter((l) => l.statusPengiriman === 'Tiba di Site').length,
+    'Dalam Pengiriman': logistics.filter((l) => l.statusPengiriman === 'Dalam Pengiriman').length,
+    'Menunggu Pickup': logistics.filter((l) => l.statusPengiriman === 'Menunggu Pickup').length,
+    Terlambat: logistics.filter((l) => l.statusPengiriman === 'Terlambat').length,
+    Turnkey: logistics.filter((l) => l.statusPengiriman === 'Tidak Perlu Kirim (Turnkey)').length,
   };
 
   const consSpks = spks.filter((s) => s.tipeSpk === 'Cons');
@@ -514,4 +372,135 @@ export function computeDashboardSummary(params: {
       ],
     },
   };
+}
+
+// ---------------------------------------------------------------------------
+// Validasi tambahan (Goods Receipt, Stok, status PO)
+// ---------------------------------------------------------------------------
+
+export const PO_STATUS_VALUES = ['Open', 'Partial GR', 'Closed', 'Cancelled'] as const;
+export type PoStatus = (typeof PO_STATUS_VALUES)[number];
+
+export function isValidPoStatus(value: unknown): value is PoStatus {
+  return typeof value === 'string' && (PO_STATUS_VALUES as readonly string[]).includes(value);
+}
+
+export const GR_STATUS_VALUES = [
+  'Diterima Penuh',
+  'Diterima Sebagian',
+  'Pending QC',
+  'Ditolak/Retur',
+] as const;
+
+export function isValidGrStatus(value: unknown): value is GoodsReceiptRecord['statusPenerimaan'] {
+  return typeof value === 'string' && (GR_STATUS_VALUES as readonly string[]).includes(value);
+}
+
+/** Status penerimaan yang menambah stok gudang. */
+export function isStockCountingGrStatus(status: string): boolean {
+  return status === 'Diterima Penuh' || status === 'Diterima Sebagian';
+}
+
+/** Total qty yang sudah diterima (menambah stok) untuk satu baris PO (No. PO + Kode Material). */
+export function calculateReceivedQty(
+  goodsReceipts: Array<Pick<GoodsReceiptRecord, 'noPo' | 'kodeMaterial' | 'qtyDiterima' | 'statusPenerimaan'>>,
+  noPo: string,
+  kodeMaterial: string
+): number {
+  return goodsReceipts
+    .filter(
+      (gr) =>
+        gr.noPo === noPo &&
+        gr.kodeMaterial === kodeMaterial &&
+        isStockCountingGrStatus(gr.statusPenerimaan)
+    )
+    .reduce((sum, gr) => sum + (Number.isFinite(gr.qtyDiterima) ? gr.qtyDiterima : 0), 0);
+}
+
+export interface GoodsReceiptQtyValidation {
+  valid: boolean;
+  error?: string;
+  remaining: number;
+}
+
+/**
+ * Memastikan qty GR masuk akal:
+ * - status "Diterima Penuh/Sebagian" wajib qty > 0;
+ * - akumulasi qty diterima tidak boleh melebihi qty PO.
+ */
+export function validateGoodsReceiptQty(params: {
+  qtyPo: number;
+  alreadyReceived: number;
+  qtyDiterima: number;
+  statusPenerimaan: string;
+}): GoodsReceiptQtyValidation {
+  const { qtyPo, alreadyReceived, qtyDiterima, statusPenerimaan } = params;
+  const remaining = Math.max(0, qtyPo - alreadyReceived);
+
+  if (!Number.isFinite(qtyDiterima) || qtyDiterima < 0) {
+    return { valid: false, remaining, error: 'Qty diterima tidak valid.' };
+  }
+
+  if (!isStockCountingGrStatus(statusPenerimaan)) {
+    return { valid: true, remaining };
+  }
+
+  if (qtyDiterima <= 0) {
+    return {
+      valid: false,
+      remaining,
+      error: `Qty diterima harus lebih dari 0 untuk status "${statusPenerimaan}".`,
+    };
+  }
+
+  if (qtyDiterima > remaining) {
+    return {
+      valid: false,
+      remaining,
+      error: `Qty diterima (${qtyDiterima}) melebihi sisa qty PO (${remaining} dari ${qtyPo}, sudah diterima ${alreadyReceived}).`,
+    };
+  }
+
+  return { valid: true, remaining };
+}
+
+/** Pengeluaran stok tidak boleh melebihi stok akhir yang tersedia. */
+export function validateStockOutflow(
+  current: Pick<StockRecord, 'stokAkhir'>,
+  qtyKeluarAdd: number
+): { valid: boolean; error?: string } {
+  if (!Number.isFinite(qtyKeluarAdd) || qtyKeluarAdd <= 0) {
+    return { valid: false, error: 'Qty keluar harus lebih dari 0.' };
+  }
+  if (qtyKeluarAdd > current.stokAkhir) {
+    return {
+      valid: false,
+      error: `Qty keluar (${qtyKeluarAdd}) melebihi stok tersedia (${current.stokAkhir}).`,
+    };
+  }
+  return { valid: true };
+}
+
+/**
+ * Membuat ID/nomor dokumen yang dijamin tidak bentrok dengan data yang sudah ada.
+ * Format tetap `PREFIX-<6 digit>` agar kompatibel dengan data lama.
+ */
+export function generateUniqueId(
+  prefix: string,
+  existing: Iterable<string>,
+  now: number = Date.now()
+): string {
+  const taken = new Set(existing);
+  for (let attempt = 0; attempt < 1000; attempt++) {
+    const candidate = `${prefix}-${String(now + attempt).slice(-6)}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+  // Sangat jarang: fallback acak 8 digit.
+  let candidate: string;
+  do {
+    candidate = `${prefix}-${Math.floor(Math.random() * 1e8)
+      .toString()
+      .padStart(8, '0')}`;
+  } while (taken.has(candidate));
+  return candidate;
 }

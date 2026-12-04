@@ -19,18 +19,29 @@ import { getApprovalTone, StatusBadge } from '../components/StatusBadge';
 import { useAuth } from '../context/AuthContext';
 import { apiFetch } from '../utils/apiClient';
 import { formatDateShort, formatRupiah } from '../utils/format';
-import { generateSpkPdf } from '../utils/pdfGenerator';
+import { generateSpkPdf } from '../utils/pdfLoader';
 
 const ROMAN_MONTHS = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X', 'XI', 'XII'];
 
-function buildSuggestedSpkNumber(existingCount: number, tipe: TipeSpk, dateStr: string): string {
+function buildSuggestedSpkNumber(
+  existingCount: number,
+  tipe: TipeSpk,
+  dateStr: string,
+  takenNumbers: Set<string> = new Set()
+): string {
   const parsed = new Date(dateStr || new Date().toISOString().slice(0, 10));
-  const monthIdx = Number.isNaN(parsed.getTime()) ? new Date().getMonth() : parsed.getMonth();
-  const year = Number.isNaN(parsed.getTime()) ? new Date().getFullYear() : parsed.getFullYear();
+  const monthIdx = Number.isNaN(parsed.getTime()) ? new Date().getMonth() : parsed.getUTCMonth();
+  const year = Number.isNaN(parsed.getTime()) ? new Date().getFullYear() : parsed.getUTCFullYear();
   const roman = ROMAN_MONTHS[monthIdx] || 'XI';
-  const seq = String(existingCount + 1).padStart(4, '0');
   const tipeCode = tipe === 'Survey' ? 'SURVEY' : 'CONS';
-  return `${seq}/CLX/SPK/${tipeCode}/${roman}/${year}`;
+  // Lewati nomor yang sudah dipakai agar saran tidak bentrok (mis. setelah ada SPK yang dihapus/diubah manual).
+  let seqNumber = existingCount + 1;
+  let candidate = `${String(seqNumber).padStart(4, '0')}/CLX/SPK/${tipeCode}/${roman}/${year}`;
+  while (takenNumbers.has(candidate) && seqNumber < existingCount + 10_000) {
+    seqNumber += 1;
+    candidate = `${String(seqNumber).padStart(4, '0')}/CLX/SPK/${tipeCode}/${roman}/${year}`;
+  }
+  return candidate;
 }
 
 export function SpkPage() {
@@ -162,7 +173,7 @@ export function SpkPage() {
       }
     }
     if (!noSpkEdited) {
-      setNoSpk(buildSuggestedSpkNumber(spks.length, nextTipe, tglSpk));
+      setNoSpk(buildSuggestedSpkNumber(spks.length, nextTipe, tglSpk, new Set(spks.map((s) => s.noSpk))));
     }
   };
 
@@ -182,7 +193,7 @@ export function SpkPage() {
     setTipeSpk('Cons');
     setMetodeSpk('CLX');
     setNoSpkEdited(false);
-    setNoSpk(buildSuggestedSpkNumber(spks.length, 'Cons', defaultDate));
+    setNoSpk(buildSuggestedSpkNumber(spks.length, 'Cons', defaultDate, new Set(spks.map((s) => s.noSpk))));
     setSiteId(firstSite?.siteId ?? '');
     setProyek(dropdown?.projectName[0] ?? '');
     setJenisSow(pickDefaultSow('Cons'));
@@ -201,9 +212,6 @@ export function SpkPage() {
     setSavingMode(downloadPdfAfterSave ? 'save-pdf' : 'save');
     setError('');
     try {
-      const matchedVendor = vendors.find(
-        (v) => v.namaVendor.trim().toLowerCase() === mitra.trim().toLowerCase()
-      );
       const res = await apiFetch<{ spk: SpkRecord }>('/api/spk', {
         method: 'POST',
         body: JSON.stringify({
@@ -216,7 +224,6 @@ export function SpkPage() {
           tipeCharger: autoFilled.tipeCharger,
           epcName: autoFilled.epcName,
           mitra,
-          idVendor: matchedVendor?.idVendor ?? '',
           nilaiSpk,
           metodeSpk: tipeSpk === 'Survey' ? 'N/A' : metodeSpk,
           proyek,
@@ -237,7 +244,15 @@ export function SpkPage() {
             item.kodePekerjaan.trim().toLowerCase() ===
             (res.spk.jenisSow || jenisSow).trim().toLowerCase()
         );
-        await generateSpkPdf(res.spk, matchedSow);
+        try {
+          await generateSpkPdf(res.spk, matchedSow);
+        } catch (pdfErr) {
+          setError(
+            `SPK ${res.spk.noSpk} berhasil disimpan, tetapi PDF gagal dibuat: ${
+              pdfErr instanceof Error ? pdfErr.message : 'terjadi kesalahan.'
+            }`
+          );
+        }
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal menerbitkan SPK.');
@@ -494,7 +509,7 @@ export function SpkPage() {
                   const nextDate = e.target.value;
                   setTglSpk(nextDate);
                   if (!noSpkEdited) {
-                    setNoSpk(buildSuggestedSpkNumber(spks.length, tipeSpk, nextDate));
+                    setNoSpk(buildSuggestedSpkNumber(spks.length, tipeSpk, nextDate, new Set(spks.map((s) => s.noSpk))));
                   }
                 }}
                 className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"

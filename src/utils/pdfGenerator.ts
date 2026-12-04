@@ -10,7 +10,9 @@ import type {
 } from '../../lib/types';
 import { formatDateShort, formatRupiah } from './format';
 
-export const COMPANY_LOGO_PATH = '/assets/aistudio/clx_launcher_icon_7f548a42.jpeg';
+import { COMPANY_LOGO_PATH } from './branding';
+
+export { COMPANY_LOGO_PATH };
 
 function formatDocDateSlash(isoOrStr: string): string {
   if (!isoOrStr) return '-';

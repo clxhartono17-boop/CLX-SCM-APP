@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useId, useMemo, useState } from 'react';
 import { ChevronLeft, ChevronRight, Search } from 'lucide-react';
 
 export interface Column<T> {
@@ -42,6 +42,7 @@ export function DataTable<T>({
   const [query, setQuery] = useState('');
   const [selectedFilter, setSelectedFilter] = useState('ALL');
   const [page, setPage] = useState(1);
+  const filterId = useId();
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -83,12 +84,12 @@ export function DataTable<T>({
           {filterOptions && filterOptions.length > 0 && (
             <div className="flex items-center gap-2">
               {filterLabel && (
-                <label htmlFor="table-filter" className="text-xs font-medium text-slate-600">
+                <label htmlFor={filterId} className="text-xs font-medium text-slate-600">
                   {filterLabel}
                 </label>
               )}
               <select
-                id="table-filter"
+                id={filterId}
                 value={selectedFilter}
                 onChange={(e) => {
                   setSelectedFilter(e.target.value);

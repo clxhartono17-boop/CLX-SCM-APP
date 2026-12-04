@@ -5,6 +5,7 @@ import {
   ClipboardCheck,
   FileSpreadsheet,
   FileText,
+  GitBranch,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -18,7 +19,7 @@ import {
 } from 'lucide-react';
 import { canAccessModule, type AppModule } from '../../lib/rbac';
 import { useAuth } from '../context/AuthContext';
-import { COMPANY_LOGO_PATH } from '../utils/pdfGenerator';
+import { COMPANY_LOGO_PATH } from '../utils/branding';
 
 interface NavItem {
   to: string;
@@ -37,6 +38,7 @@ const NAV_ITEMS: NavItem[] = [
   { to: '/logistics', label: 'Logistic & Delivery', module: 'logistics', icon: Truck },
   { to: '/goods-receipt', label: 'Goods Receipt', module: 'goods-receipt', icon: PackageCheck },
   { to: '/stock', label: 'Stock Management', module: 'stock', icon: Warehouse },
+  { to: '/trace', label: 'Traceability', module: 'trace', icon: GitBranch },
   { to: '/configuration', label: 'Konfigurasi & User', module: 'configuration', icon: Settings },
 ];
 

@@ -3,12 +3,10 @@ import { applyRoleBaselinePermissions, formatSheetFlag, parseSheetFlag } from '.
 import {
   aggregateDbPoRecords,
   applyGoodsReceiptToStock,
-  applyStockOpnameToStock,
   calculatePoLineTotal,
   calculateStockStatus,
   computeDashboardSummary,
   computeVendorDynamicMetrics,
-  type StockOpnameInput,
 } from './scmRules';
 import type {
   AuthUser,
@@ -25,36 +23,27 @@ import type {
   ProcurementRecord,
   QuerySite,
   SpkRecord,
-  StockOpnameRecord,
   StockRecord,
   VendorRecord,
 } from './types';
 
-function resolveRawCredentials() {
+const DEFAULT_MIN_STOK = 5;
+
+function getGoogleSheetsCredentials() {
   const stripQuotes = (s: string | undefined) =>
     (s ?? '').trim().replace(/^["']|["']$/g, '').trim();
 
-  let sheetId = stripQuotes(
-    process.env.GOOGLE_SHEET_ID ||
-      process.env.GOOGLE_SHEETS_ID ||
-      process.env.GOOGLE_SPREADSHEET_ID
-  );
+  let sheetId = stripQuotes(process.env.GOOGLE_SHEET_ID);
   // Support users pasting a full Google Sheets URL instead of just the ID
   const urlMatch = sheetId.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
   if (urlMatch) {
     sheetId = urlMatch[1];
   }
 
-  let clientEmail = stripQuotes(
-    process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL || process.env.GOOGLE_CLIENT_EMAIL
-  );
-  let rawPrivateKey = stripQuotes(
-    process.env.GOOGLE_PRIVATE_KEY ||
-      process.env.GOOGLE_SERVICE_ACCOUNT_KEY ||
-      process.env.GOOGLE_SERVICE_ACCOUNT_JSON
-  );
+  let clientEmail = stripQuotes(process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL);
+  let rawPrivateKey = stripQuotes(process.env.GOOGLE_PRIVATE_KEY);
 
-  // Support users pasting the full Service Account JSON into GOOGLE_PRIVATE_KEY or GOOGLE_SERVICE_ACCOUNT_JSON
+  // Support users pasting the full Service Account JSON into GOOGLE_PRIVATE_KEY
   if (rawPrivateKey.startsWith('{')) {
     try {
       const parsed = JSON.parse(rawPrivateKey) as {
@@ -67,27 +56,6 @@ function resolveRawCredentials() {
       // Keep raw value to report PEM format error cleanly
     }
   }
-
-  return { sheetId, clientEmail, rawPrivateKey };
-}
-
-export function getMissingGoogleSheetsEnvVars(): string[] {
-  const { sheetId, clientEmail, rawPrivateKey } = resolveRawCredentials();
-  const missing: string[] = [];
-  if (!sheetId) missing.push('GOOGLE_SHEET_ID');
-  if (!clientEmail) missing.push('GOOGLE_SERVICE_ACCOUNT_EMAIL');
-  if (!rawPrivateKey) missing.push('GOOGLE_PRIVATE_KEY');
-  return missing;
-}
-
-export function formatMissingGoogleSheetsEnvMessage(): string {
-  const missing = getMissingGoogleSheetsEnvVars();
-  const list = missing.length > 0 ? missing.join(', ') : 'GOOGLE_SHEET_ID, GOOGLE_SERVICE_ACCOUNT_EMAIL, GOOGLE_PRIVATE_KEY';
-  return `Google Sheets belum dikonfigurasi. Variabel berikut belum terbaca di server: ${list}. Tambahkan di Environment Variables (jika menggunakan Vercel: Project Settings -> Environment Variables, lalu klik Redeploy).`;
-}
-
-function getGoogleSheetsCredentials() {
-  const { sheetId, clientEmail, rawPrivateKey } = resolveRawCredentials();
 
   if (!sheetId || !clientEmail || !rawPrivateKey) {
     return null;
@@ -105,9 +73,6 @@ export function classifyGoogleSheetsError(err: unknown): string {
   const msg = err instanceof Error ? err.message : String(err ?? '');
   const lower = msg.toLowerCase();
 
-  if (lower.includes('google sheets belum dikonfigurasi')) {
-    return msg;
-  }
   if (
     lower.includes('api has not been used') ||
     lower.includes('accessnotconfigured') ||
@@ -146,7 +111,9 @@ let cachedSheetsClient: { client: sheets_v4.Sheets; sheetId: string } | null = n
 function requireSheetsClient(): { client: sheets_v4.Sheets; sheetId: string } {
   const creds = getGoogleSheetsCredentials();
   if (!creds) {
-    throw new Error(formatMissingGoogleSheetsEnvMessage());
+    throw new Error(
+      'Google Sheets belum dikonfigurasi. Pastikan GOOGLE_SHEET_ID, GOOGLE_SERVICE_ACCOUNT_EMAIL, dan GOOGLE_PRIVATE_KEY sudah diatur.'
+    );
   }
   if (cachedSheetsClient && cachedSheetsClient.sheetId === creds.sheetId) {
     return cachedSheetsClient;
@@ -161,13 +128,43 @@ function requireSheetsClient(): { client: sheets_v4.Sheets; sheetId: string } {
   return cachedSheetsClient;
 }
 
-function parseNumber(val: unknown): number {
+/**
+ * Mengubah nilai sel Google Sheets menjadi angka.
+ * Mendukung angka polos ("1500000", "0.11"), format Indonesia ("Rp 1.500.000,50")
+ * dan format US ("1,500,000.50"). Nilai tidak valid menghasilkan 0.
+ */
+export function parseNumber(val: unknown): number {
   if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
-  const cleaned = String(val ?? '')
-    .replace(/[^0-9.-]/g, '')
-    .trim();
-  const parsed = Number(cleaned);
-  return Number.isFinite(parsed) ? parsed : 0;
+  let s = String(val ?? '').trim();
+  if (!s) return 0;
+
+  const negative = /^\(.*\)$/.test(s) || /^-/.test(s.replace(/^[^0-9-]*/, ''));
+  s = s.replace(/[^0-9.,]/g, '');
+  if (!s) return 0;
+
+  const dotCount = (s.match(/\./g) ?? []).length;
+  const commaCount = (s.match(/,/g) ?? []).length;
+
+  if (dotCount > 0 && commaCount > 0) {
+    // Pemisah yang muncul terakhir adalah desimal.
+    if (s.lastIndexOf(',') > s.lastIndexOf('.')) {
+      s = s.replace(/\./g, '').replace(',', '.');
+    } else {
+      s = s.replace(/,/g, '');
+    }
+  } else if (dotCount > 1) {
+    s = s.replace(/\./g, ''); // 1.500.000 -> pemisah ribuan
+  } else if (commaCount > 1) {
+    s = s.replace(/,/g, ''); // 1,500,000 -> pemisah ribuan
+  } else if (commaCount === 1) {
+    const [intPart, fracPart] = s.split(',');
+    // "1,500" dianggap ribuan; "1,5" / "0,25" dianggap desimal.
+    s = fracPart.length === 3 && intPart.length >= 1 && intPart !== '0' ? `${intPart}${fracPart}` : `${intPart}.${fracPart}`;
+  }
+
+  const parsed = Number(s);
+  if (!Number.isFinite(parsed)) return 0;
+  return negative ? -parsed : parsed;
 }
 
 function parseSheetDate(val: unknown): string {
@@ -201,132 +198,50 @@ function colVal(row: string[], map: Map<string, number>, ...candidates: string[]
   return '';
 }
 
-export function sanitizeSheetCellValue(value: string | number): string | number {
-  if (typeof value === 'number') {
-    return Number.isFinite(value) ? value : 0;
-  }
-  const str = String(value ?? '');
-  if (!str || str.startsWith("'")) return str;
-  const trimmed = str.trimStart();
-  if (/^[=+\-@\t\r]/.test(str) || /^[=+\-@\t\r]/.test(trimmed)) {
-    return `'${str}`;
-  }
-  return str;
-}
-
-function colIndexToLetter(index0Based: number): string {
-  let n = index0Based + 1;
-  let result = '';
-  while (n > 0) {
-    const rem = (n - 1) % 26;
-    result = String.fromCharCode(65 + rem) + result;
-    n = Math.floor((n - 1) / 26);
-  }
-  return result || 'A';
+function getCacheTtlMs(): number {
+  const raw = process.env.SHEETS_CACHE_TTL_MS;
+  if (raw === undefined || raw.trim() === '') return 10_000;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 10_000;
 }
 
 interface CacheEntry {
   expiresAt: number;
-  rows: string[][];
+  promise: Promise<string[][]>;
 }
 
-const SHEET_READ_CACHE = new Map<string, CacheEntry>();
-const DEFAULT_CACHE_TTL_MS = 15_000;
-const QUERY_CACHE_TTL_MS = 60_000;
+// Cache pembacaan singkat + de-duplikasi request paralel. Dibersihkan setiap kali ada penulisan.
+const readCache = new Map<string, CacheEntry>();
 
-function getCacheTtlForRange(range: string): number {
-  const lower = range.toLowerCase();
-  if (lower.startsWith('query!') || lower.startsWith("'master")) {
-    return QUERY_CACHE_TTL_MS;
-  }
-  return DEFAULT_CACHE_TTL_MS;
+export function invalidateSheetCache(): void {
+  readCache.clear();
 }
 
-export function invalidateSheetCache(tabHint?: string): void {
-  if (!tabHint) {
-    SHEET_READ_CACHE.clear();
-    return;
-  }
-  const normHint = tabHint.replace(/^'|'$/g, '').toLowerCase();
-  for (const key of SHEET_READ_CACHE.keys()) {
-    if (key.toLowerCase().includes(normHint)) {
-      SHEET_READ_CACHE.delete(key);
-    }
-  }
-}
-
-async function readSheetValues(range: string, useCache = true): Promise<string[][]> {
-  const cacheKey = `v:${range}`;
-  if (useCache) {
-    const hit = SHEET_READ_CACHE.get(cacheKey);
-    if (hit && hit.expiresAt > Date.now()) {
-      return hit.rows;
-    }
-  }
-
+async function fetchSheetValues(range: string): Promise<string[][]> {
   const ctx = requireSheetsClient();
   const res = await ctx.client.spreadsheets.values.get({
     spreadsheetId: ctx.sheetId,
     range,
     valueRenderOption: 'UNFORMATTED_VALUE',
   });
-  const rows = (res.data.values ?? []).map((row) => row.map((cell) => String(cell ?? '')));
-  SHEET_READ_CACHE.set(cacheKey, {
-    expiresAt: Date.now() + getCacheTtlForRange(range),
-    rows,
-  });
-  return rows;
+  return (res.data.values ?? []).map((row) => row.map((cell) => String(cell ?? '')));
 }
 
-async function readSheetValuesBatch(
-  ranges: string[],
-  useCache = true
-): Promise<Map<string, string[][]>> {
-  const result = new Map<string, string[][]>();
-  const missing: string[] = [];
+async function readSheetValues(range: string): Promise<string[][]> {
+  const ttl = getCacheTtlMs();
+  if (ttl === 0) return fetchSheetValues(range);
 
-  for (const r of ranges) {
-    const hit = useCache ? SHEET_READ_CACHE.get(`v:${r}`) : undefined;
-    if (hit && hit.expiresAt > Date.now()) {
-      result.set(r, hit.rows);
-    } else {
-      missing.push(r);
-    }
-  }
+  const now = Date.now();
+  const cached = readCache.get(range);
+  if (cached && cached.expiresAt > now) return cached.promise;
 
-  if (missing.length === 0) return result;
-
-  try {
-    const ctx = requireSheetsClient();
-    const res = await ctx.client.spreadsheets.values.batchGet({
-      spreadsheetId: ctx.sheetId,
-      ranges: missing,
-      valueRenderOption: 'UNFORMATTED_VALUE',
-    });
-    const valueRanges = res.data.valueRanges ?? [];
-    missing.forEach((range, idx) => {
-      const vr = valueRanges[idx];
-      const rows = (vr?.values ?? []).map((row) => row.map((cell) => String(cell ?? '')));
-      SHEET_READ_CACHE.set(`v:${range}`, {
-        expiresAt: Date.now() + getCacheTtlForRange(range),
-        rows,
-      });
-      result.set(range, rows);
-    });
-    return result;
-  } catch (err) {
-    const msg = err instanceof Error ? err.message.toLowerCase() : String(err ?? '').toLowerCase();
-    if (msg.includes('unable to parse range')) {
-      const entries = await Promise.all(
-        missing.map(async (r) => [r, await readSheetValuesOptional(r, useCache)] as const)
-      );
-      for (const [r, rows] of entries) {
-        result.set(r, rows);
-      }
-      return result;
-    }
-    throw err;
-  }
+  const promise = fetchSheetValues(range);
+  readCache.set(range, { expiresAt: now + ttl, promise });
+  // Jangan simpan hasil gagal agar request berikutnya mencoba lagi.
+  promise.catch(() => {
+    if (readCache.get(range)?.promise === promise) readCache.delete(range);
+  });
+  return promise;
 }
 
 async function readSheetFormulas(range: string): Promise<string[][]> {
@@ -339,110 +254,48 @@ async function readSheetFormulas(range: string): Promise<string[][]> {
   return (res.data.values ?? []).map((row) => row.map((cell) => String(cell ?? '')));
 }
 
-async function appendSheetRows(
-  tabRange: string,
-  rows: Array<Array<string | number>>
-): Promise<void> {
-  if (rows.length === 0) return;
+/**
+ * Mencegah formula injection: teks yang diawali = + - @ akan dieksekusi Sheets (USER_ENTERED).
+ * Awalan apostrof membuatnya tersimpan sebagai teks biasa.
+ */
+export function sanitizeSheetCell<T extends string | number | null>(value: T): T {
+  if (typeof value === 'string' && /^[=+\-@\t\r]/.test(value)) {
+    return `'${value}` as T;
+  }
+  return value;
+}
+
+async function appendSheetRow(tabRange: string, values: Array<string | number>): Promise<void> {
   const ctx = requireSheetsClient();
-  const safeRows = rows.map((row) => row.map((v) => sanitizeSheetCellValue(v)));
   await ctx.client.spreadsheets.values.append({
     spreadsheetId: ctx.sheetId,
     range: tabRange,
     valueInputOption: 'USER_ENTERED',
     insertDataOption: 'INSERT_ROWS',
-    requestBody: { values: safeRows },
+    requestBody: { values: [values.map((v) => sanitizeSheetCell(v))] },
   });
-  const tabName = tabRange.split('!')[0] ?? tabRange;
-  invalidateSheetCache(tabName);
-}
-
-async function appendSheetRow(tabRange: string, values: Array<string | number>): Promise<void> {
-  await appendSheetRows(tabRange, [values]);
-}
-
-async function appendSheetRowsOptional(
-  tabRange: string,
-  rows: Array<Array<string | number>>
-): Promise<boolean> {
-  if (rows.length === 0) return true;
-  try {
-    await appendSheetRows(tabRange, rows);
-    return true;
-  } catch (err) {
-    const msg = err instanceof Error ? err.message.toLowerCase() : String(err ?? '').toLowerCase();
-    if (msg.includes('unable to parse range')) {
-      return false;
-    }
-    throw err;
-  }
-}
-
-async function appendSheetRowOptional(
-  tabRange: string,
-  values: Array<string | number>
-): Promise<boolean> {
-  return appendSheetRowsOptional(tabRange, [values]);
-}
-
-interface RowKeyCheck {
-  colIndex: number;
-  expectedValue: string;
-  keyHeaders?: string[];
+  invalidateSheetCache();
 }
 
 /**
  * Updates a specific 1-indexed row in Google Sheets while preserving any existing formula cells (=...)
- * and sanitizing non-formula cell values against formula injection.
- * If keyCheck is provided and the target row key shifted due to concurrent edits, re-locates the row.
  */
 async function updateSheetRowSafe(
   tabName: string,
   rowNumber1Based: number,
   endColLetter: string,
-  values: Array<string | number | null>,
-  keyCheck?: RowKeyCheck
+  values: Array<string | number | null>
 ): Promise<void> {
   const ctx = requireSheetsClient();
-  let targetRow = rowNumber1Based;
-  let range = `'${tabName}'!A${targetRow}:${endColLetter}${targetRow}`;
-  let existingFormulas = (await readSheetFormulas(range))[0] ?? [];
-
-  if (keyCheck) {
-    const currentKey = String(existingFormulas[keyCheck.colIndex] ?? '').trim().toLowerCase();
-    const expected = keyCheck.expectedValue.trim().toLowerCase();
-    if (currentKey !== expected) {
-      const allRows = await readSheetValues(`'${tabName}'!A1:${endColLetter}`, false);
-      const headers = allRows.length > 0 ? headerIndexMap(allRows[0]) : new Map<string, number>();
-      let relocatedRow = -1;
-      for (let i = 1; i < allRows.length; i++) {
-        const candidate =
-          (keyCheck.keyHeaders && keyCheck.keyHeaders.length > 0
-            ? colVal(allRows[i], headers, ...keyCheck.keyHeaders)
-            : '') || String(allRows[i][keyCheck.colIndex] ?? '').trim();
-        if (candidate.toLowerCase() === expected) {
-          relocatedRow = i + 1;
-          break;
-        }
-      }
-      if (relocatedRow <= 1) {
-        throw new Error(`Baris data '${keyCheck.expectedValue}' di tab '${tabName}' berubah atau telah dihapus.`);
-      }
-      targetRow = relocatedRow;
-      range = `'${tabName}'!A${targetRow}:${endColLetter}${targetRow}`;
-      existingFormulas = (await readSheetFormulas(range))[0] ?? [];
-    }
-  }
+  const range = `'${tabName}'!A${rowNumber1Based}:${endColLetter}${rowNumber1Based}`;
+  const existingFormulas = (await readSheetFormulas(range))[0] ?? [];
 
   const merged = values.map((val, idx) => {
     const currentFormula = existingFormulas[idx];
     if (typeof currentFormula === 'string' && currentFormula.trim().startsWith('=')) {
       return currentFormula;
     }
-    if (val === null) {
-      return existingFormulas[idx] ?? '';
-    }
-    return sanitizeSheetCellValue(val);
+    return val === null ? (existingFormulas[idx] ?? '') : sanitizeSheetCell(val);
   });
 
   await ctx.client.spreadsheets.values.update({
@@ -451,12 +304,12 @@ async function updateSheetRowSafe(
     valueInputOption: 'USER_ENTERED',
     requestBody: { values: [merged] },
   });
-  invalidateSheetCache(tabName);
+  invalidateSheetCache();
 }
 
-async function readSheetValuesOptional(range: string, useCache = true): Promise<string[][]> {
+async function readSheetValuesOptional(range: string): Promise<string[][]> {
   try {
-    return await readSheetValues(range, useCache);
+    return await readSheetValues(range);
   } catch (err) {
     const msg = err instanceof Error ? err.message.toLowerCase() : String(err ?? '').toLowerCase();
     if (msg.includes('unable to parse range')) {
@@ -465,25 +318,6 @@ async function readSheetValuesOptional(range: string, useCache = true): Promise<
     throw err;
   }
 }
-
-export const STOCK_OPNAME_TAB = 'Stock Opname';
-export const STOCK_OPNAME_HEADERS = [
-  'ID Opname',
-  'Tanggal Opname',
-  'Kategori',
-  'Kode Material',
-  'Nama Material',
-  'Spec',
-  'UoM',
-  'Stok Sistem',
-  'Hasil Opname (Stok Awal)',
-  'Selisih',
-  'Harga Satuan',
-  'Nilai Stok Baru',
-  'Petugas',
-  'Catatan',
-];
-const ensuredStockOpnameSheetIds = new Set<string>();
 
 export function parseOtorisasiRows(
   rows: string[][],
@@ -584,8 +418,6 @@ export function parseOtorisasiRows(
       const rawApprovalCoo = getCell(r, -1, 'Hak Akses - Approval COO', 'Hak Akses/Approval COO', 'Approval COO');
       const rawApprovalCfo = getCell(r, -1, 'Hak Akses - Approval CFO', 'Hak Akses/Approval CFO', 'Approval CFO');
       const rawConfig = getCell(r, -1, 'Hak Akses - Configuration', 'Hak Akses/Configuration', 'Configuration');
-      const rawActive = getCell(r, -1, 'Aktif', 'Status', 'Status Akun', 'Active');
-      const active = rawActive === '' ? true : parseSheetFlag(rawActive);
 
       const rawFlagsEmpty = [rawScm, rawGa, rawProcurement, rawVm, rawLogistic].every((f) => f === '');
       const parsedPerms = {
@@ -604,11 +436,48 @@ export function parseOtorisasiRows(
         email: getCell(r, 1, 'Email', 'E-mail'),
         userName: getCell(r, 2, 'User Name', 'Username', 'Nama'),
         role,
-        active,
         password: includePasswords ? getCell(r, 4, 'Password', 'Pass') : undefined,
         permissions: applyRoleBaselinePermissions(role, parsedPerms, rawFlagsEmpty),
       };
     });
+}
+
+export interface AuditEntry {
+  timestamp: string;
+  user: string;
+  role: string;
+  action: string;
+  entityType: string;
+  entityId: string;
+  summary: string;
+  detail: string;
+}
+
+const AUDIT_TAB = 'Audit Log';
+const AUDIT_HEADERS = ['Waktu', 'User', 'Role', 'Aksi', 'Entitas', 'ID', 'Ringkasan', 'Detail'];
+let auditTabReady = false;
+
+async function ensureAuditTab(): Promise<void> {
+  if (auditTabReady) return;
+  const ctx = requireSheetsClient();
+  const meta = await ctx.client.spreadsheets.get({
+    spreadsheetId: ctx.sheetId,
+    fields: 'sheets.properties.title',
+  });
+  const exists = meta.data.sheets?.some((sh) => sh.properties?.title === AUDIT_TAB);
+  if (!exists) {
+    await ctx.client.spreadsheets.batchUpdate({
+      spreadsheetId: ctx.sheetId,
+      requestBody: { requests: [{ addSheet: { properties: { title: AUDIT_TAB } } }] },
+    });
+    await ctx.client.spreadsheets.values.update({
+      spreadsheetId: ctx.sheetId,
+      range: `'${AUDIT_TAB}'!A1:H1`,
+      valueInputOption: 'RAW',
+      requestBody: { values: [AUDIT_HEADERS] },
+    });
+  }
+  auditTabReady = true;
 }
 
 export const scmRepo = {
@@ -616,55 +485,63 @@ export const scmRepo = {
     return isGoogleSheetsConfigured();
   },
 
-  async getOtorisasiUsers(includePasswords = false, useCache = true): Promise<OtorisasiRecord[]> {
-    const rows = await readSheetValues('Otorisasi!A1:Z50', useCache);
+  /** Mencatat jejak audit (tab "Audit Log" dibuat otomatis bila belum ada). */
+  async appendAudit(entry: AuditEntry): Promise<void> {
+    await ensureAuditTab();
+    await appendSheetRow(`'${AUDIT_TAB}'!A1:H`, [
+      entry.timestamp,
+      entry.user,
+      entry.role,
+      entry.action,
+      entry.entityType,
+      entry.entityId,
+      entry.summary,
+      entry.detail.slice(0, 3000),
+    ]);
+  },
+
+  async getAudit(filter: { entityId?: string; limit?: number } = {}): Promise<AuditEntry[]> {
+    const rows = await readSheetValuesOptional(`'${AUDIT_TAB}'!A1:H`);
+    if (rows.length < 2) return [];
+    const list = rows.slice(1).map((r) => ({
+      timestamp: (r[0] ?? '').replace(/^'/, ''),
+      user: r[1] ?? '',
+      role: r[2] ?? '',
+      action: r[3] ?? '',
+      entityType: r[4] ?? '',
+      entityId: r[5] ?? '',
+      summary: r[6] ?? '',
+      detail: r[7] ?? '',
+    }));
+    const filtered = filter.entityId
+      ? list.filter((e) => e.entityId === filter.entityId || e.detail.includes(filter.entityId!))
+      : list;
+    return filtered.reverse().slice(0, filter.limit ?? 200);
+  },
+
+  /** Paksa pembacaan berikutnya mengambil data terbaru dari Google Sheets. */
+  invalidateCache(): void {
+    invalidateSheetCache();
+  },
+
+  async getOtorisasiUsers(includePasswords = false): Promise<OtorisasiRecord[]> {
+    const rows = await readSheetValues('Otorisasi!A1:Z');
     return parseOtorisasiRows(rows, includePasswords);
   },
 
-  async migrateUserPasswordHash(email: string, passwordHash: string): Promise<void> {
-    const rows = await readSheetValues('Otorisasi!A1:Z50', false);
-    const headers = rows.length > 0 ? headerIndexMap(rows[0]) : new Map<string, number>();
-    for (let i = 1; i < rows.length; i++) {
-      const emailCell = colVal(rows[i], headers, 'Email', 'E-mail') || String(rows[i][1] ?? '').trim();
-      if (emailCell.toLowerCase() === email.toLowerCase()) {
-        const existingRow = rows[i];
-        const updatedRow: Array<string | number | null> = [
-          existingRow[0] ?? null,
-          existingRow[1] ?? email,
-          existingRow[2] ?? null,
-          existingRow[3] ?? null,
-          passwordHash,
-          existingRow[5] ?? null,
-          existingRow[6] ?? null,
-          existingRow[7] ?? null,
-          existingRow[8] ?? null,
-          existingRow[9] ?? null,
-        ];
-        await updateSheetRowSafe('Otorisasi', i + 1, 'J', updatedRow, {
-          colIndex: 1,
-          expectedValue: emailCell,
-          keyHeaders: ['Email', 'E-mail'],
-        });
-        return;
-      }
-    }
-  },
-
   async upsertOtorisasiUser(input: OtorisasiRecord & { passwordHash?: string }): Promise<AuthUser> {
-    const rows = await readSheetValues('Otorisasi!A1:Z50', false);
-    const headers = rows.length > 0 ? headerIndexMap(rows[0]) : new Map<string, number>();
+    const rows = await readSheetValues('Otorisasi!A1:Z');
+    const headers = rows.length > 0 ? headerIndexMap(rows[0]) : new Map();
     let matchRowIndex = -1;
-    let existingRow: string[] = [];
     for (let i = 1; i < rows.length; i++) {
       const emailCell = colVal(rows[i], headers, 'Email', 'E-mail') || String(rows[i][1] ?? '').trim();
       if (emailCell.toLowerCase() === input.email.toLowerCase()) {
         matchRowIndex = i + 1;
-        existingRow = rows[i];
         break;
       }
     }
 
-    const rowArray: Array<string | number | null> = [
+    const rowArray = [
       input.no || rows.length,
       input.email,
       input.userName,
@@ -677,37 +554,10 @@ export const scmRepo = {
       formatSheetFlag(input.permissions.logistic),
     ];
 
-    // Write optional extended columns (Approval COO, Approval CFO, Configuration, Aktif) if present in sheet header
-    const maxCol = Math.max(rows[0]?.length ?? 10, rows[1]?.length ?? 10, 10);
-    for (let c = 10; c < maxCol; c++) {
-      rowArray.push(existingRow[c] ?? null);
-    }
-    const findHeaderIdx = (...candidates: string[]) => {
-      for (const c of candidates) {
-        const idx = headers.get(c.toLowerCase());
-        if (idx !== undefined) return idx;
-      }
-      return -1;
-    };
-    const cooIdx = findHeaderIdx('Hak Akses - Approval COO', 'Hak Akses/Approval COO', 'Approval COO');
-    if (cooIdx >= 10) rowArray[cooIdx] = formatSheetFlag(Boolean(input.permissions.approvalCOO));
-    const cfoIdx = findHeaderIdx('Hak Akses - Approval CFO', 'Hak Akses/Approval CFO', 'Approval CFO');
-    if (cfoIdx >= 10) rowArray[cfoIdx] = formatSheetFlag(Boolean(input.permissions.approvalCFO));
-    const cfgIdx = findHeaderIdx('Hak Akses - Configuration', 'Hak Akses/Configuration', 'Configuration');
-    if (cfgIdx >= 10) rowArray[cfgIdx] = formatSheetFlag(Boolean(input.permissions.configuration));
-    const activeIdx = findHeaderIdx('Aktif', 'Status', 'Status Akun', 'Active');
-    if (activeIdx >= 10) rowArray[activeIdx] = formatSheetFlag(input.active !== false);
-
-    const endCol = colIndexToLetter(rowArray.length - 1);
-
     if (matchRowIndex > 1) {
-      await updateSheetRowSafe('Otorisasi', matchRowIndex, endCol, rowArray, {
-        colIndex: 1,
-        expectedValue: input.email,
-        keyHeaders: ['Email', 'E-mail'],
-      });
+      await updateSheetRowSafe('Otorisasi', matchRowIndex, 'J', rowArray);
     } else {
-      await appendSheetRow(`Otorisasi!A1:${endCol}50`, rowArray.map((v) => v ?? ''));
+      await appendSheetRow('Otorisasi!A1:J', rowArray.map((v) => v ?? ''));
     }
 
     return {
@@ -715,15 +565,15 @@ export const scmRepo = {
       email: input.email,
       userName: input.userName,
       role: input.role,
-      active: input.active !== false,
       permissions: input.permissions,
     };
   },
 
   async getQuerySites(): Promise<QuerySite[]> {
-    const batch = await readSheetValuesBatch(['Query!A1:AR3676', 'Query!AX1:AX3676']);
-    const mainRows = batch.get('Query!A1:AR3676') ?? [];
-    const axRows = batch.get('Query!AX1:AX3676') ?? [];
+    const [mainRows, axRows] = await Promise.all([
+      readSheetValuesOptional('Query!A1:AR'),
+      readSheetValuesOptional('Query!AX1:AX'),
+    ]);
     if (mainRows.length < 2) return [];
     const headers = headerIndexMap(mainRows[0]);
     const sites: QuerySite[] = [];
@@ -750,28 +600,8 @@ export const scmRepo = {
     return sites;
   },
 
-  async searchQuerySites(query: string, limit = 50): Promise<{ sites: QuerySite[]; total: number }> {
-    const allSites = await this.getQuerySites();
-    const q = query.trim().toLowerCase();
-    const matched = !q
-      ? allSites
-      : allSites.filter(
-          (s) =>
-            s.siteId.toLowerCase().includes(q) ||
-            s.locationName.toLowerCase().includes(q) ||
-            s.city.toLowerCase().includes(q) ||
-            s.province.toLowerCase().includes(q) ||
-            s.epcName.toLowerCase().includes(q)
-        );
-    const safeLimit = Math.max(1, Math.min(500, limit));
-    return {
-      sites: matched.slice(0, safeLimit),
-      total: matched.length,
-    };
-  },
-
   async getMasterSow(): Promise<MasterSowItem[]> {
-    const rows = await readSheetValuesOptional("'Master SOW'!A1:D200");
+    const rows = await readSheetValuesOptional("'Master SOW'!A1:D");
     if (rows.length < 2) return [];
     const headers = headerIndexMap(rows[0]);
     return rows
@@ -786,7 +616,7 @@ export const scmRepo = {
   },
 
   async getMasterItems(): Promise<MasterItem[]> {
-    const rows = await readSheetValuesOptional("'Master Item'!A1:G49");
+    const rows = await readSheetValuesOptional("'Master Item'!A1:G");
     if (rows.length < 2) return [];
     const headers = headerIndexMap(rows[0]);
     return rows
@@ -819,7 +649,7 @@ export const scmRepo = {
       projectName: [],
       termin: [],
     };
-    const rows = await readSheetValuesOptional("'Master Dropdown'!A1:H50");
+    const rows = await readSheetValuesOptional("'Master Dropdown'!A1:H");
     if (rows.length < 2) return emptyDropdown;
     const headers = headerIndexMap(rows[0]);
     const collect = (colName: string): string[] => {
@@ -870,7 +700,7 @@ export const scmRepo = {
   },
 
   async saveVendor(vendor: VendorRecord, isEdit: boolean): Promise<VendorRecord> {
-    const rows = await readSheetValuesOptional("'Vendor Management'!A1:L", false);
+    const rows = await readSheetValuesOptional("'Vendor Management'!A1:L");
     const headers = rows.length > 0 ? headerIndexMap(rows[0]) : new Map();
     const rowPayload: Array<string | number | null> = [
       vendor.idVendor,
@@ -896,11 +726,7 @@ export const scmRepo = {
         }
       }
       if (rowNum > 1) {
-        await updateSheetRowSafe('Vendor Management', rowNum, 'L', rowPayload, {
-          colIndex: 0,
-          expectedValue: vendor.idVendor,
-          keyHeaders: ['ID Vendor'],
-        });
+        await updateSheetRowSafe('Vendor Management', rowNum, 'L', rowPayload);
         return vendor;
       }
     }
@@ -939,7 +765,6 @@ export const scmRepo = {
         kontakClx: colVal(r, headers, 'Kontak CLX'),
         picSite: colVal(r, headers, 'PIC Site'),
         linkMaps: colVal(r, headers, 'Link Maps'),
-        idVendor: colVal(r, headers, 'ID Vendor'),
       }));
   },
 
@@ -970,15 +795,11 @@ export const scmRepo = {
     ];
 
     if (isEdit) {
-      const rows = await readSheetValuesOptional("'SPK Management'!A1:V", false);
+      const rows = await readSheetValuesOptional("'SPK Management'!A1:V");
       const headers = rows.length > 0 ? headerIndexMap(rows[0]) : new Map();
       for (let i = 1; i < rows.length; i++) {
         if (colVal(rows[i], headers, 'No. SPK') === spk.noSpk) {
-          await updateSheetRowSafe('SPK Management', i + 1, 'V', rowPayload, {
-            colIndex: 0,
-            expectedValue: spk.noSpk,
-            keyHeaders: ['No. SPK'],
-          });
+          await updateSheetRowSafe('SPK Management', i + 1, 'V', rowPayload);
           return spk;
         }
       }
@@ -1056,11 +877,8 @@ export const scmRepo = {
   },
 
   async getDbPos(): Promise<DbPoRecord[]> {
-    const [procurements, goodsReceipts, rows] = await Promise.all([
-      this.getProcurements(),
-      this.getGoodsReceipts(),
-      readSheetValuesOptional("'DB PO'!A1:P"),
-    ]);
+    const procurements = await this.getProcurements();
+    const rows = await readSheetValuesOptional("'DB PO'!A1:P");
     const metaMap = new Map<string, Partial<DbPoRecord>>();
     if (rows.length >= 2) {
       const headers = headerIndexMap(rows[0]);
@@ -1075,7 +893,7 @@ export const scmRepo = {
         });
       }
     }
-    return aggregateDbPoRecords(procurements, metaMap, goodsReceipts);
+    return aggregateDbPoRecords(procurements, metaMap);
   },
 
   async updateDbPoMeta(
@@ -1086,7 +904,7 @@ export const scmRepo = {
     const current = dbPos.find((d) => d.noPo === noPo);
     if (!current) return;
 
-    const rows = await readSheetValuesOptional("'DB PO'!A1:P", false);
+    const rows = await readSheetValuesOptional("'DB PO'!A1:P");
     const headers = rows.length > 0 ? headerIndexMap(rows[0]) : new Map();
     const rowPayload: Array<string | number | null> = [
       current.noPo,
@@ -1109,11 +927,7 @@ export const scmRepo = {
 
     for (let i = 1; i < rows.length; i++) {
       if (colVal(rows[i], headers, 'No. PO') === noPo) {
-        await updateSheetRowSafe('DB PO', i + 1, 'P', rowPayload, {
-          colIndex: 0,
-          expectedValue: noPo,
-          keyHeaders: ['No. PO'],
-        });
+        await updateSheetRowSafe('DB PO', i + 1, 'P', rowPayload);
         return;
       }
     }
@@ -1153,7 +967,7 @@ export const scmRepo = {
   },
 
   async saveGaReadiness(record: GaReadinessRecord, isEdit: boolean): Promise<GaReadinessRecord> {
-    const rows = await readSheetValuesOptional("'GA & Site Readiness'!A1:L", false);
+    const rows = await readSheetValuesOptional("'GA & Site Readiness'!A1:L");
     const headers = rows.length > 0 ? headerIndexMap(rows[0]) : new Map();
     const rowPayload: Array<string | number | null> = [
       record.no || rows.length,
@@ -1173,11 +987,7 @@ export const scmRepo = {
     if (isEdit) {
       for (let i = 1; i < rows.length; i++) {
         if (colVal(rows[i], headers, 'Site ID') === record.siteId) {
-          await updateSheetRowSafe('GA & Site Readiness', i + 1, 'L', rowPayload, {
-            colIndex: 1,
-            expectedValue: record.siteId,
-            keyHeaders: ['Site ID'],
-          });
+          await updateSheetRowSafe('GA & Site Readiness', i + 1, 'L', rowPayload);
           return record;
         }
       }
@@ -1242,15 +1052,11 @@ export const scmRepo = {
     ];
 
     if (isEdit) {
-      const rows = await readSheetValuesOptional("'Logistic & Delivery'!A1:S", false);
+      const rows = await readSheetValuesOptional("'Logistic & Delivery'!A1:S");
       const headers = rows.length > 0 ? headerIndexMap(rows[0]) : new Map();
       for (let i = 1; i < rows.length; i++) {
         if (colVal(rows[i], headers, 'ID', 'No. DO') === record.id) {
-          await updateSheetRowSafe('Logistic & Delivery', i + 1, 'S', rowPayload, {
-            colIndex: 0,
-            expectedValue: record.id,
-            keyHeaders: ['ID', 'No. DO'],
-          });
+          await updateSheetRowSafe('Logistic & Delivery', i + 1, 'S', rowPayload);
           return record;
         }
       }
@@ -1299,29 +1105,6 @@ export const scmRepo = {
     const [stockProject, stockGa] = await Promise.all([this.getStockProject(), this.getStockGa()]);
     const stockResult = applyGoodsReceiptToStock(record, unitPrice, spec, stockProject, stockGa);
 
-    // Update stock first so a Stock write failure never leaves an orphan GR without stock increment
-    if (stockResult.targetTab) {
-      const targetList =
-        stockResult.targetTab === 'Stock Management'
-          ? stockResult.updatedProject
-          : stockResult.updatedGa;
-      const updatedItem = targetList.find((s) => s.kodeMaterial === record.kodeMaterial);
-      if (updatedItem) {
-        await this.upsertStockItem(stockResult.targetTab, updatedItem);
-        await appendSheetRowOptional("'Mutasi Stok'!A1:I", [
-          record.tglGr || new Date().toISOString().slice(0, 10),
-          stockResult.targetTab,
-          record.kodeMaterial,
-          record.namaMaterial,
-          'MASUK (GR)',
-          record.qtyDiterima,
-          updatedItem.stokAkhir,
-          record.noGr,
-          record.penerimaLogistik,
-        ]);
-      }
-    }
-
     await appendSheetRow("'Goods Receipt'!A1:Q", [
       record.id,
       record.noGr,
@@ -1342,7 +1125,17 @@ export const scmRepo = {
       record.catatan,
     ]);
 
-    invalidateSheetCache('DB PO');
+    if (stockResult.targetTab) {
+      const targetList =
+        stockResult.targetTab === 'Stock Management'
+          ? stockResult.updatedProject
+          : stockResult.updatedGa;
+      const updatedItem = targetList.find((s) => s.kodeMaterial === record.kodeMaterial);
+      if (updatedItem) {
+        await this.upsertStockItem(stockResult.targetTab, updatedItem);
+      }
+    }
+
     return { gr: record, stockTabUpdated: stockResult.targetTab };
   },
 
@@ -1368,11 +1161,16 @@ export const scmRepo = {
         const stokAwal = parseNumber(colVal(r, headers, 'Stok Awal'));
         const qtyMasuk = parseNumber(colVal(r, headers, 'Qty Masuk'));
         const qtyKeluar = parseNumber(colVal(r, headers, 'Qty Keluar'));
+        // Gunakan nilai sheet bila sel terisi (termasuk 0); hitung sendiri hanya jika sel kosong.
+        const rawStokAkhir = colVal(r, headers, 'Stok Akhir');
         const stokAkhir =
-          parseNumber(colVal(r, headers, 'Stok Akhir')) ||
-          Math.max(0, stokAwal + qtyMasuk - qtyKeluar);
-        const minStok = parseNumber(colVal(r, headers, 'Min Stok')) || 5;
+          rawStokAkhir !== ''
+            ? parseNumber(rawStokAkhir)
+            : Math.max(0, stokAwal + qtyMasuk - qtyKeluar);
+        const rawMinStok = colVal(r, headers, 'Min Stok');
+        const minStok = rawMinStok !== '' ? Math.max(0, parseNumber(rawMinStok)) : DEFAULT_MIN_STOK;
         const hargaSatuan = parseNumber(colVal(r, headers, 'Harga Satuan'));
+        const rawNilaiStok = colVal(r, headers, 'Nilai Stok');
         return {
           kodeMaterial: colVal(r, headers, 'Kode Material'),
           namaMaterial: colVal(r, headers, 'Nama Material'),
@@ -1385,7 +1183,7 @@ export const scmRepo = {
           stokAkhir,
           minStok,
           hargaSatuan,
-          nilaiStok: parseNumber(colVal(r, headers, 'Nilai Stok')) || stokAkhir * hargaSatuan,
+          nilaiStok: rawNilaiStok !== '' ? parseNumber(rawNilaiStok) : stokAkhir * hargaSatuan,
           statusStok: calculateStockStatus(stokAkhir, minStok),
         };
       });
@@ -1395,7 +1193,7 @@ export const scmRepo = {
     tabName: 'Stock Management' | 'Stock GA',
     item: StockRecord
   ): Promise<StockRecord> {
-    const rows = await readSheetValuesOptional(`'${tabName}'!A1:K`, false);
+    const rows = await readSheetValuesOptional(`'${tabName}'!A1:K`);
     const headers = rows.length > 0 ? headerIndexMap(rows[0]) : new Map();
     const rowPayload: Array<string | number | null> = [
       item.kodeMaterial,
@@ -1405,288 +1203,20 @@ export const scmRepo = {
       item.stokAwal,
       item.qtyMasuk,
       item.qtyKeluar,
-      item.stokAkhir, // Formula preserved automatically by updateSheetRowSafe if cell starts with '='
+      null, // Formula Stok Akhir
       item.minStok,
       item.hargaSatuan,
-      item.nilaiStok, // Formula preserved automatically by updateSheetRowSafe if cell starts with '='
+      null, // Formula Nilai Stok
     ];
 
     for (let i = 1; i < rows.length; i++) {
       if (colVal(rows[i], headers, 'Kode Material') === item.kodeMaterial) {
-        await updateSheetRowSafe(tabName, i + 1, 'K', rowPayload, {
-          colIndex: 0,
-          expectedValue: item.kodeMaterial,
-          keyHeaders: ['Kode Material'],
-        });
+        await updateSheetRowSafe(tabName, i + 1, 'K', rowPayload);
         return item;
       }
     }
     await appendSheetRow(`'${tabName}'!A1:K`, rowPayload.map((v) => v ?? ''));
     return item;
-  },
-
-  async ensureStockOpnameSheet(): Promise<{ created: boolean; sheetTitle: string }> {
-    const ctx = requireSheetsClient();
-    if (ensuredStockOpnameSheetIds.has(ctx.sheetId)) {
-      return { created: false, sheetTitle: STOCK_OPNAME_TAB };
-    }
-
-    const meta = await ctx.client.spreadsheets.get({
-      spreadsheetId: ctx.sheetId,
-      fields: 'sheets.properties(sheetId,title)',
-    });
-
-    const existing = meta.data.sheets?.find(
-      (s) => s.properties?.title?.trim().toLowerCase() === STOCK_OPNAME_TAB.toLowerCase()
-    );
-
-    let created = false;
-    let targetSheetId = existing?.properties?.sheetId ?? undefined;
-    const actualTitle = existing?.properties?.title ?? STOCK_OPNAME_TAB;
-
-    if (!existing) {
-      const addRes = await ctx.client.spreadsheets.batchUpdate({
-        spreadsheetId: ctx.sheetId,
-        requestBody: {
-          requests: [
-            {
-              addSheet: {
-                properties: {
-                  title: STOCK_OPNAME_TAB,
-                  gridProperties: {
-                    frozenRowCount: 1,
-                  },
-                },
-              },
-            },
-          ],
-        },
-      });
-      targetSheetId = addRes.data.replies?.[0]?.addSheet?.properties?.sheetId ?? undefined;
-      created = true;
-    }
-
-    const headerRows = await readSheetValuesOptional(`'${actualTitle}'!A1:N1`, false);
-    const firstRow = headerRows[0] ?? [];
-    const hasHeader = firstRow.some((cell) => cell.trim() !== '');
-
-    if (created || !hasHeader) {
-      await ctx.client.spreadsheets.values.update({
-        spreadsheetId: ctx.sheetId,
-        range: `'${actualTitle}'!A1:N1`,
-        valueInputOption: 'USER_ENTERED',
-        requestBody: { values: [STOCK_OPNAME_HEADERS] },
-      });
-
-      if (targetSheetId !== undefined) {
-        try {
-          await ctx.client.spreadsheets.batchUpdate({
-            spreadsheetId: ctx.sheetId,
-            requestBody: {
-              requests: [
-                {
-                  repeatCell: {
-                    range: {
-                      sheetId: targetSheetId,
-                      startRowIndex: 0,
-                      endRowIndex: 1,
-                      startColumnIndex: 0,
-                      endColumnIndex: STOCK_OPNAME_HEADERS.length,
-                    },
-                    cell: {
-                      userEnteredFormat: {
-                        backgroundColor: { red: 0.059, green: 0.298, blue: 0.506 },
-                        textFormat: {
-                          bold: true,
-                          foregroundColor: { red: 1, green: 1, blue: 1 },
-                        },
-                        horizontalAlignment: 'CENTER',
-                        verticalAlignment: 'MIDDLE',
-                      },
-                    },
-                    fields:
-                      'userEnteredFormat(backgroundColor,textFormat,horizontalAlignment,verticalAlignment)',
-                  },
-                },
-              ],
-            },
-          });
-        } catch {
-          // Non-fatal if styling fails
-        }
-      }
-    }
-
-    ensuredStockOpnameSheetIds.add(ctx.sheetId);
-    return { created, sheetTitle: actualTitle };
-  },
-
-  async getStockOpnames(): Promise<StockOpnameRecord[]> {
-    await this.ensureStockOpnameSheet();
-    const rows = await readSheetValuesOptional(`'${STOCK_OPNAME_TAB}'!A1:N`);
-    if (rows.length < 2) return [];
-    const headers = headerIndexMap(rows[0]);
-    const list: StockOpnameRecord[] = rows
-      .slice(1)
-      .filter((r) => Boolean(colVal(r, headers, 'Kode Material', 'ID Opname')))
-      .map((r, idx) => {
-        const rawCat = colVal(r, headers, 'Kategori');
-        const kategori: KategoriKebutuhan =
-          rawCat.toUpperCase() === 'GA' ? 'GA' : 'Material Project';
-        const stokSistem = parseNumber(colVal(r, headers, 'Stok Sistem'));
-        const stokOpname = parseNumber(
-          colVal(r, headers, 'Hasil Opname (Stok Awal)', 'Hasil Opname', 'Stok Opname')
-        );
-        const rawSelisih = colVal(r, headers, 'Selisih');
-        const selisih = rawSelisih !== '' ? parseNumber(rawSelisih) : stokOpname - stokSistem;
-        const hargaSatuan = parseNumber(colVal(r, headers, 'Harga Satuan'));
-        const nilaiStokBaru =
-          parseNumber(colVal(r, headers, 'Nilai Stok Baru')) || stokOpname * hargaSatuan;
-        return {
-          idOpname: colVal(r, headers, 'ID Opname') || `OPN-${idx + 1}`,
-          tglOpname: parseSheetDate(colVal(r, headers, 'Tanggal Opname', 'Tgl Opname')),
-          kategori,
-          kodeMaterial: colVal(r, headers, 'Kode Material'),
-          namaMaterial: colVal(r, headers, 'Nama Material'),
-          spec: colVal(r, headers, 'Spec'),
-          uom: colVal(r, headers, 'UoM', 'Uom'),
-          stokSistem,
-          stokOpname,
-          selisih,
-          hargaSatuan,
-          nilaiStokBaru,
-          petugas: colVal(r, headers, 'Petugas'),
-          catatan: colVal(r, headers, 'Catatan'),
-        };
-      });
-    return list.reverse();
-  },
-
-  async recordStockOpname(inputs: StockOpnameInput[]): Promise<{
-    records: StockOpnameRecord[];
-    stockProject: StockRecord[];
-    stockGa: StockRecord[];
-    sheetCreated: boolean;
-  }> {
-    const { created } = await this.ensureStockOpnameSheet();
-    let [stockProject, stockGa, masterItems] = await Promise.all([
-      this.getStockProject(),
-      this.getStockGa(),
-      this.getMasterItems(),
-    ]);
-
-    const records: StockOpnameRecord[] = [];
-    const opnameRows: Array<Array<string | number>> = [];
-    const mutasiRows: Array<Array<string | number>> = [];
-
-    for (const input of inputs) {
-      const isGa = input.kategori === 'GA';
-      const tabName = isGa ? 'Stock GA' : 'Stock Management';
-      const currentList = isGa ? stockGa : stockProject;
-      const result = applyStockOpnameToStock(input, currentList, masterItems);
-
-      if (isGa) {
-        stockGa = result.updatedList;
-      } else {
-        stockProject = result.updatedList;
-      }
-
-      // 1. Update Stok Awal = Hasil Opname (Qty Masuk = 0, Qty Keluar = 0)
-      await this.upsertStockItem(tabName, result.updatedItem);
-
-      const rec = result.opnameRecord;
-      records.push(rec);
-
-      opnameRows.push([
-        rec.idOpname,
-        rec.tglOpname,
-        rec.kategori,
-        rec.kodeMaterial,
-        rec.namaMaterial,
-        rec.spec,
-        rec.uom,
-        rec.stokSistem,
-        rec.stokOpname,
-        rec.selisih,
-        rec.hargaSatuan,
-        rec.nilaiStokBaru,
-        rec.petugas,
-        rec.catatan,
-      ]);
-
-      mutasiRows.push([
-        rec.tglOpname,
-        tabName,
-        rec.kodeMaterial,
-        rec.namaMaterial,
-        'OPNAME (STOK AWAL)',
-        rec.selisih,
-        rec.stokOpname,
-        rec.idOpname,
-        rec.petugas,
-      ]);
-    }
-
-    // 2. Catat semua histori ke tab "Stock Opname" dalam 1 batch
-    await appendSheetRows(`'${STOCK_OPNAME_TAB}'!A1:N`, opnameRows);
-
-    // 3. Catat semua mutasi ke tab "Mutasi Stok" (jika ada) dalam 1 batch
-    await appendSheetRowsOptional("'Mutasi Stok'!A1:I", mutasiRows);
-
-    invalidateSheetCache('Stock Management');
-    invalidateSheetCache('Stock GA');
-    invalidateSheetCache(STOCK_OPNAME_TAB);
-
-    return {
-      records,
-      stockProject,
-      stockGa,
-      sheetCreated: created,
-    };
-  },
-
-  async recordStockAdjustment(
-    tabName: 'Stock Management' | 'Stock GA',
-    updated: StockRecord,
-    qtyKeluarAdd: number,
-    actor: string
-  ): Promise<StockRecord> {
-    await this.upsertStockItem(tabName, updated);
-    if (qtyKeluarAdd > 0) {
-      await appendSheetRowOptional("'Mutasi Stok'!A1:I", [
-        new Date().toISOString().slice(0, 10),
-        tabName,
-        updated.kodeMaterial,
-        updated.namaMaterial,
-        'KELUAR (ADJ)',
-        qtyKeluarAdd,
-        updated.stokAkhir,
-        'ADJUSTMENT',
-        actor,
-      ]);
-    }
-    return updated;
-  },
-
-  async appendAuditLog(
-    actorEmail: string,
-    actorRole: string,
-    action: string,
-    targetDoc: string,
-    details: string
-  ): Promise<void> {
-    try {
-      await appendSheetRowOptional("'Audit Log'!A1:F", [
-        new Date().toISOString(),
-        actorEmail,
-        actorRole,
-        action,
-        targetDoc,
-        details,
-      ]);
-    } catch {
-      // Never block business flow if optional Audit Log write fails
-    }
   },
 
   async getDashboardSummary(): Promise<DashboardSummary> {

@@ -13,9 +13,6 @@ const DEFAULT_PERMS: UserPermissions = {
   procurement: false,
   vm: false,
   logistic: false,
-  approvalCOO: false,
-  approvalCFO: false,
-  configuration: false,
 };
 
 const PERM_LABELS: Array<{ key: keyof UserPermissions; label: string; desc: string }> = [
@@ -24,9 +21,6 @@ const PERM_LABELS: Array<{ key: keyof UserPermissions; label: string; desc: stri
   { key: 'procurement', label: 'Hak Akses - Procurement', desc: 'Procurement Dept (PO & DB PO)' },
   { key: 'vm', label: 'Hak Akses - VM', desc: 'VM Dept (Vendor & SPK)' },
   { key: 'logistic', label: 'Hak Akses - Logistic', desc: 'Logistic Dept (DO, GR & Stock)' },
-  { key: 'approvalCOO', label: 'Approval COO', desc: 'Hak Approve / Reject pengajuan SPK' },
-  { key: 'approvalCFO', label: 'Approval CFO', desc: 'Hak Approve / Reject pengajuan PO' },
-  { key: 'configuration', label: 'Configuration', desc: 'Akses Manajemen User & Otorisasi' },
 ];
 
 export function ConfigurationPage() {
@@ -40,7 +34,6 @@ export function ConfigurationPage() {
   const [userName, setUserName] = useState('');
   const [role, setRole] = useState('');
   const [password, setPassword] = useState('');
-  const [active, setActive] = useState(true);
   const [permissions, setPermissions] = useState<UserPermissions>(DEFAULT_PERMS);
 
   const loadUsers = async () => {
@@ -64,7 +57,6 @@ export function ConfigurationPage() {
     setUserName('');
     setRole('');
     setPassword('');
-    setActive(true);
     setPermissions({ ...DEFAULT_PERMS });
     setModalOpen(true);
   };
@@ -74,7 +66,6 @@ export function ConfigurationPage() {
     setUserName(u.userName);
     setRole(u.role);
     setPassword('');
-    setActive(u.active !== false);
     setPermissions({ ...u.permissions });
     setModalOpen(true);
   };
@@ -94,7 +85,6 @@ export function ConfigurationPage() {
           email,
           userName,
           role,
-          active,
           password: password || undefined,
           permissions,
         }),
@@ -114,10 +104,7 @@ export function ConfigurationPage() {
       header: 'User Name & Email',
       render: (r) => (
         <div>
-          <div className="flex items-center gap-2">
-            <span className="text-xs font-semibold text-slate-900">{r.userName}</span>
-            {r.active === false && <StatusBadge label="Non-Aktif" tone="danger" />}
-          </div>
+          <div className="text-xs font-semibold text-slate-900">{r.userName}</div>
           <div className="font-mono text-[11px] text-slate-500">{r.email}</div>
         </div>
       ),
@@ -306,27 +293,9 @@ JWT_SECRET="minimal-32-karakter-rahasia-produksi"`}
             </div>
           </div>
 
-          <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5">
-            <div>
-              <div className="text-xs font-semibold text-slate-800">Status Akun</div>
-              <div className="text-[11px] text-slate-500">
-                Akun Non-Aktif otomatis ditolak saat login maupun request API aktif.
-              </div>
-            </div>
-            <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-slate-800">
-              <input
-                type="checkbox"
-                checked={active}
-                onChange={(e) => setActive(e.target.checked)}
-                className="h-4 w-4 rounded border-slate-300 text-[#0F4C81]"
-              />
-              <span>{active ? 'Aktif' : 'Non-Aktif'}</span>
-            </label>
-          </div>
-
           <div>
             <div className="mb-2 text-xs font-semibold text-slate-700">
-              Matriks Hak Akses Departemen &amp; Approval (YA / TIDAK)
+              Matriks Hak Akses Departemen (YA / TIDAK)
             </div>
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
               {PERM_LABELS.map((item) => (

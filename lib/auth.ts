@@ -3,17 +3,34 @@ import type { Request, Response } from 'express';
 import type { AuthUser } from './types';
 
 export const SESSION_COOKIE_NAME = 'clx_scm_session';
+export const SESSION_TTL_SECONDS = 60 * 60 * 12;
 
 // Read JWT_SECRET from environment or generate an ephemeral per-process fallback secret
 const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
 
+let secretWarningShown = false;
+
+function warnOnce(message: string): void {
+  if (secretWarningShown) return;
+  secretWarningShown = true;
+  console.warn(`[auth] ${message}`);
+}
+
 function getJwtSecret(): string {
   const envSecret = process.env.JWT_SECRET?.trim();
   if (envSecret && envSecret.length >= 16) return envSecret;
+
+  if (process.env.NODE_ENV === 'production') {
+    warnOnce(
+      'JWT_SECRET belum diatur (minimal 16 karakter). Gunakan secret acak yang kuat di environment production.'
+    );
+  }
+
   const sheetSeed = `${process.env.GOOGLE_SHEET_ID ?? ''}:${process.env.GOOGLE_PRIVATE_KEY ?? ''}`.trim();
   if (sheetSeed.length > 10) {
     return crypto.createHash('sha256').update(`clx-scm-jwt:${sheetSeed}`).digest('hex');
   }
+  // Ephemeral secret: sesi akan hilang setiap proses/instance restart.
   return EPHEMERAL_SECRET;
 }
 
@@ -34,7 +51,7 @@ export interface SessionPayload {
   exp: number;
 }
 
-export function signSessionJwt(user: AuthUser, ttlSeconds = 60 * 60 * 2): string {
+export function signSessionJwt(user: AuthUser, ttlSeconds = SESSION_TTL_SECONDS): string {
   const header = base64UrlEncode(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
   const now = Math.floor(Date.now() / 1000);
   const payload: SessionPayload = {
@@ -68,8 +85,18 @@ export function verifySessionJwt(token: string | undefined | null): SessionPaylo
   }
 
   try {
+    const parsedHeader = JSON.parse(base64UrlDecode(header)) as { alg?: string };
+    if (parsedHeader?.alg !== 'HS256') return null;
+
     const parsed = JSON.parse(base64UrlDecode(encodedPayload)) as SessionPayload;
-    if (!parsed || typeof parsed.exp !== 'number' || parsed.exp < Math.floor(Date.now() / 1000)) {
+    if (
+      !parsed ||
+      typeof parsed.exp !== 'number' ||
+      parsed.exp < Math.floor(Date.now() / 1000) ||
+      !parsed.user ||
+      typeof parsed.user.email !== 'string' ||
+      !parsed.user.permissions
+    ) {
       return null;
     }
     return parsed;
@@ -105,14 +132,34 @@ export function verifyPassword(inputPassword: string, storedPassword: string): b
   return inputBuf.length === storedBuf.length && crypto.timingSafeEqual(inputBuf, storedBuf);
 }
 
+let dummyScryptHash: string | null = null;
+
+/**
+ * Menjalankan verifikasi scrypt palsu agar waktu respons login untuk akun yang tidak ada
+ * setara dengan akun yang ada (mengurangi user enumeration lewat timing).
+ */
+export function burnPasswordCheck(inputPassword: string): void {
+  dummyScryptHash ??= hashPasswordScrypt('clx-scm-dummy-password');
+  verifyPassword(inputPassword, dummyScryptHash);
+}
+
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    // Cookie dengan encoding rusak tidak boleh menjatuhkan request (sebelumnya melempar URIError -> 500).
+    return value;
+  }
+}
+
 export function parseCookies(cookieHeader: string | undefined): Record<string, string> {
   if (!cookieHeader) return {};
   const result: Record<string, string> = {};
   for (const part of cookieHeader.split(';')) {
     const eqIndex = part.indexOf('=');
     if (eqIndex <= 0) continue;
-    const key = decodeURIComponent(part.slice(0, eqIndex).trim());
-    const val = decodeURIComponent(part.slice(eqIndex + 1).trim());
+    const key = safeDecodeURIComponent(part.slice(0, eqIndex).trim());
+    const val = safeDecodeURIComponent(part.slice(eqIndex + 1).trim());
     result[key] = val;
   }
   return result;
@@ -130,25 +177,17 @@ function isHttpsRequest(req: Request): boolean {
   return Boolean(req.secure);
 }
 
-function isCrossSiteFrameRequest(req: Request): boolean {
-  const secFetchSite = req.headers['sec-fetch-site'];
-  return typeof secFetchSite === 'string' && secFetchSite.toLowerCase() === 'cross-site';
-}
-
 export function setSessionCookie(req: Request, res: Response, token: string): void {
   const https = isHttpsRequest(req);
-  const crossSite = isCrossSiteFrameRequest(req);
-  const maxAge = 60 * 60 * 2;
+  const maxAge = SESSION_TTL_SECONDS;
   const parts = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
     `Max-Age=${maxAge}`,
   ];
-  if (https && crossSite) {
+  if (https) {
     parts.push('SameSite=None', 'Secure', 'Partitioned');
-  } else if (https) {
-    parts.push('SameSite=Lax', 'Secure');
   } else {
     parts.push('SameSite=Lax');
   }
@@ -157,17 +196,14 @@ export function setSessionCookie(req: Request, res: Response, token: string): vo
 
 export function clearSessionCookie(req: Request, res: Response): void {
   const https = isHttpsRequest(req);
-  const crossSite = isCrossSiteFrameRequest(req);
   const parts = [
     `${SESSION_COOKIE_NAME}=`,
     'Path=/',
     'HttpOnly',
     'Max-Age=0',
   ];
-  if (https && crossSite) {
+  if (https) {
     parts.push('SameSite=None', 'Secure', 'Partitioned');
-  } else if (https) {
-    parts.push('SameSite=Lax', 'Secure');
   } else {
     parts.push('SameSite=Lax');
   }

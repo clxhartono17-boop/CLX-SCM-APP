@@ -16,7 +16,6 @@ export interface AuthUser {
   email: string;
   userName: string;
   role: string;
-  active?: boolean;
   permissions: UserPermissions;
 }
 
@@ -109,7 +108,6 @@ export interface SpkRecord {
   kontakClx?: string;
   picSite?: string;
   linkMaps?: string;
-  idVendor?: string;
 }
 
 export type KategoriKebutuhan = 'Material Project' | 'GA';
@@ -235,23 +233,6 @@ export interface StockRecord {
   hargaSatuan: number;
   nilaiStok: number;
   statusStok: 'Aman' | 'Perlu Restock' | 'Habis';
-}
-
-export interface StockOpnameRecord {
-  idOpname: string;
-  tglOpname: string;
-  kategori: KategoriKebutuhan;
-  kodeMaterial: string;
-  namaMaterial: string;
-  spec: string;
-  uom: string;
-  stokSistem: number;
-  stokOpname: number;
-  selisih: number;
-  hargaSatuan: number;
-  nilaiStokBaru: number;
-  petugas: string;
-  catatan: string;
 }
 
 export interface DashboardSummary {

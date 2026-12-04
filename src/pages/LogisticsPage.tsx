@@ -17,7 +17,7 @@ import { StatusBadge } from '../components/StatusBadge';
 import { useAuth } from '../context/AuthContext';
 import { apiFetch } from '../utils/apiClient';
 import { formatDateShort } from '../utils/format';
-import { generateDoPdf } from '../utils/pdfGenerator';
+import { generateDoPdf } from '../utils/pdfLoader';
 
 export function LogisticsPage() {
   const { user } = useAuth();

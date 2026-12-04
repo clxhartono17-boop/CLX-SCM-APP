@@ -4,7 +4,7 @@ import { ArrowRight, Lock, Mail } from 'lucide-react';
 import { getDefaultRouteForUser } from '../../lib/rbac';
 import { useAuth } from '../context/AuthContext';
 import { apiFetch } from '../utils/apiClient';
-import { COMPANY_LOGO_PATH } from '../utils/pdfGenerator';
+import { COMPANY_LOGO_PATH } from '../utils/branding';
 
 export function LoginPage() {
   const { user, login } = useAuth();
@@ -15,7 +15,7 @@ export function LoginPage() {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [sheetsError, setSheetsError] = useState('');
-  const [sheetsUserCount, setSheetsUserCount] = useState<number | null>(null);
+  const [sheetsConnected, setSheetsConnected] = useState(false);
 
   useEffect(() => {
     if (user) {
@@ -27,11 +27,10 @@ export function LoginPage() {
     apiFetch<{
       sheetsConnected: boolean;
       sheetsError?: string;
-      userCount?: number;
     }>('/api/auth/status')
       .then((res) => {
         if (res.sheetsError) setSheetsError(res.sheetsError);
-        if (typeof res.userCount === 'number') setSheetsUserCount(res.userCount);
+        setSheetsConnected(Boolean(res.sheetsConnected));
       })
       .catch(() => {});
   }, []);
@@ -117,9 +116,9 @@ export function LoginPage() {
             </div>
           )}
 
-          {!sheetsError && sheetsUserCount !== null && (
+          {!sheetsError && sheetsConnected && (
             <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs text-emerald-800">
-              Terhubung ke Google Sheets ({sheetsUserCount} akun terbaca di tab Otorisasi).
+              Terhubung ke Google Sheets.
             </div>
           )}
 

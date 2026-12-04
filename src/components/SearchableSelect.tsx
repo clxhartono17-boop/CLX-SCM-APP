@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, Search } from 'lucide-react';
 
 export interface SelectOption {
@@ -30,6 +30,33 @@ export function SearchableSelect({
 }: SearchableSelectProps) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState('');
+  const containerRef = useRef<HTMLDivElement>(null);
+
+  // Tutup dropdown saat klik di luar atau menekan Escape.
+  useEffect(() => {
+    if (!open) return;
+    const handlePointerDown = (e: MouseEvent | TouchEvent) => {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setOpen(false);
+        setSearch('');
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setOpen(false);
+        setSearch('');
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('touchstart', handlePointerDown);
+    document.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('touchstart', handlePointerDown);
+      document.removeEventListener('keydown', handleKey);
+    };
+  }, [open]);
 
   const selected = options.find((o) => o.value === value);
 
@@ -47,7 +74,7 @@ export function SearchableSelect({
   }, [options, search]);
 
   return (
-    <div className="relative">
+    <div className="relative" ref={containerRef}>
       <label htmlFor={id} className="mb-1.5 block text-xs font-semibold text-slate-700">
         {label} {required && <span className="text-red-600">*</span>}
       </label>
@@ -56,6 +83,7 @@ export function SearchableSelect({
         id={id}
         type="button"
         disabled={disabled}
+        aria-haspopup="listbox"
         aria-expanded={open}
         onClick={() => setOpen((prev) => !prev)}
         className="flex w-full items-center justify-between gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-left text-sm text-slate-900 focus:border-[#0F4C81] focus:outline-none focus:ring-2 focus:ring-[#0F4C81]/15 disabled:cursor-not-allowed disabled:bg-slate-100"
